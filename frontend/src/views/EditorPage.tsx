@@ -32,7 +32,7 @@ import {
   FolderPlus,
   Edit2
 } from 'lucide-react';
-import { CanvasEditor, CanvasEditorHandle, SelectedElementInfo } from '../CanvasEditor';
+import { CanvasEditor, CanvasEditorHandle, SelectedElementInfo, CommentTargetInfo, CanvasCommentPin } from '../CanvasEditor';
 import { TokensPanel } from '../TokensPanel';
 import { AIChatPanel } from '../AIChatPanel';
 import { ScenariosManager } from '../ScenariosManager';
@@ -198,6 +198,9 @@ export const EditorPage: React.FC<EditorPageProps> = ({
   const [copiedCode, setCopiedCode] = useState(false);
   const [selectedElement, setSelectedElement] = useState<SelectedElementInfo | null>(null);
   const [commentsRefresh, setCommentsRefresh] = useState(0);
+  const [comments, setComments] = useState<CanvasCommentPin[]>([]);
+  const [commentTarget, setCommentTarget] = useState<CommentTargetInfo | null>(null);
+  const [focusedCommentId, setFocusedCommentId] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
   const [exportingBundle, setExportingBundle] = useState<string | null>(null);
   const [showDevTools, setShowDevTools] = useState(false);
@@ -297,6 +300,29 @@ export const EditorPage: React.FC<EditorPageProps> = ({
       })
       .catch(console.error);
   }, [project.id]);
+
+  // Comentários da tela ativa: alimenta os pins numerados no canvas e o painel.
+  useEffect(() => {
+    const sid = activeScreen.id;
+    if (!sid || sid === 'temp') {
+      setComments([]);
+      return;
+    }
+    let cancelled = false;
+    fetch(`/api/comments/screen/${sid}`)
+      .then(r => (r.ok ? r.json() : []))
+      .then((list) => {
+        if (!cancelled && Array.isArray(list)) setComments(list);
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [activeScreen.id, commentsRefresh]);
+
+  // Ao trocar de tela, o alvo de comentário anterior não faz mais sentido.
+  useEffect(() => {
+    setCommentTarget(null);
+    setFocusedCommentId(null);
+  }, [activeScreen.id]);
 
   // Atalhos de desfazer/refazer quando o foco está no editor (dentro do canvas
   // o próprio runtime encaminha o Ctrl+Z e F12).
@@ -426,6 +452,29 @@ export const EditorPage: React.FC<EditorPageProps> = ({
   const handleSendCommentToAI = (commentText: string) => {
     setAiPromptInstruction(commentText);
     setActiveTab('ai');
+  };
+
+  const refreshComments = () => setCommentsRefresh(v => v + 1);
+
+  const handleCommentElementPicked = (target: CommentTargetInfo) => {
+    setCommentTarget(target);
+    setFocusedCommentId(null);
+    setActiveTab('comments');
+  };
+
+  const handleCommentPinClicked = (commentId: string) => {
+    setFocusedCommentId(commentId);
+    setActiveTab('comments');
+  };
+
+  const handleCommentToggleResolve = async (commentId: string, status: string) => {
+    const action = status === 'resolved' ? 'reopen' : 'resolve';
+    try {
+      await fetch(`/api/comments/${commentId}/${action}`, { method: 'PATCH' });
+    } catch (e) {
+      console.error(e);
+    }
+    refreshComments();
   };
 
   const handleSaveScreen = async () => {
@@ -850,12 +899,24 @@ export const EditorPage: React.FC<EditorPageProps> = ({
                   if (devtoolsNodeId) setDevToolsTargetNodeId(devtoolsNodeId);
                   setShowDevTools(true);
                 }}
-                onNewCommentOnElement={(selector, snippet) => {
+                onNewCommentOnElement={(selector, snippet, pin) => {
+                  setCommentTarget({
+                    selector,
+                    snippet,
+                    pinX: pin?.pinX,
+                    pinY: pin?.pinY,
+                  });
+                  setFocusedCommentId(null);
                   setActiveTab('comments');
                   if (selector) {
                     setAiPromptInstruction(`Ajuste no elemento ${selector}${snippet ? ` ("${snippet}")` : ''}: `);
                   }
                 }}
+                comments={comments}
+                commentTarget={commentTarget}
+                onCommentElementPicked={handleCommentElementPicked}
+                onCommentPinClicked={handleCommentPinClicked}
+                onCommentToggleResolve={handleCommentToggleResolve}
               />
             )}
           </div>
@@ -999,6 +1060,10 @@ export const EditorPage: React.FC<EditorPageProps> = ({
               <CommentsPanel
                 screenId={activeScreen.id}
                 refreshKey={commentsRefresh}
+                initialElementContext={commentTarget}
+                focusedCommentId={focusedCommentId}
+                onChanged={refreshComments}
+                onClearElementContext={() => setCommentTarget(null)}
                 onSendToAI={handleSendCommentToAI}
               />
             )}

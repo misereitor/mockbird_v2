@@ -36,6 +36,12 @@ const CANVAS_RUNTIME = `
         let devtoolsInspectActive = false;
         let devtoolsSelectedNode = null;
         let devtoolsNetworkCounter = 0;
+        let commentPinsLayer = null;
+        let commentTargetBox = null;
+        let commentPinsList = [];
+        let activeCommentSelector = null;
+        let activeCommentSnippet = null;
+        let commentPickActive = false;
 
         function post(payload) {
           window.parent.postMessage(payload, '*');
@@ -240,7 +246,8 @@ const CANVAS_RUNTIME = `
 
         function devtoolsExcluded(node) {
           if (!node || node.nodeType !== 1) return true;
-          if (node.id === 'mb-overlay' || node.id === 'mb-drop-marker' || node.id === 'mb-devtools-hover-box') return true;
+          if (node.id === 'mb-overlay' || node.id === 'mb-drop-marker' || node.id === 'mb-devtools-hover-box' || node.id === 'mb-comment-pins' || node.id === 'mb-comment-target-box') return true;
+          if (node.closest && node.closest('#mb-comment-pins, #mb-comment-target-box, #mb-overlay')) return true;
           if (node.id === 'mockbird-presentation-styles' || node.id === 'mockbird-presentation-runtime' || node.id === 'mockbird-runtime-script' || node.id === 'mockbird-runtime-style' || node.id === 'mockbird-tailwind-config' || node.id === 'mockbird-tailwind-script' || node.id === 'mockbird-dynamic-tokens') return true;
           return false;
         }
@@ -521,7 +528,7 @@ const CANVAS_RUNTIME = `
         }
 
         function isOverlayTarget(node) {
-          return !!(node && node.closest && node.closest('#mb-overlay, #mb-drop-marker'));
+          return !!(node && node.closest && node.closest('#mb-overlay, #mb-drop-marker, #mb-comment-pins, #mb-comment-target-box'));
         }
 
         function isFormControl(node) {
@@ -535,7 +542,7 @@ const CANVAS_RUNTIME = `
             const root = document.getElementById('mockbird-root');
             if (!root) return;
             const clone = root.cloneNode(true);
-            clone.querySelectorAll('#mb-overlay, #mb-drop-marker, #mb-devtools-hover-box, [data-mb-injected-action], #mockbird-screen-css, #mockbird-screen-js, #mock-toast, #mock-live').forEach(function (n) { n.remove(); });
+            clone.querySelectorAll('#mb-overlay, #mb-drop-marker, #mb-devtools-hover-box, #mb-comment-pins, #mb-comment-target-box, [data-mb-injected-action], #mockbird-screen-css, #mockbird-screen-js, #mock-toast, #mock-live').forEach(function (n) { n.remove(); });
             clone.querySelectorAll('.mb-hover, .mb-selected, .mb-editing').forEach(function (n) {
               n.classList.remove('mb-hover', 'mb-selected', 'mb-editing');
             });
@@ -546,7 +553,7 @@ const CANVAS_RUNTIME = `
             post({ type: 'MOCKBIRD_HTML_CHANGED', html: clone.innerHTML });
           } else {
             const clone = document.documentElement.cloneNode(true);
-            clone.querySelectorAll('#mb-overlay, #mb-drop-marker, #mb-devtools-hover-box, #mockbird-presentation-styles, #mockbird-presentation-runtime, #mockbird-runtime-script, #mockbird-runtime-style, #mockbird-dynamic-tokens, #mockbird-tailwind-config, #mockbird-tailwind-script, [data-mb-injected-action], #mockbird-screen-css, #mockbird-screen-js, #mock-toast, #mock-live').forEach(function (n) { n.remove(); });
+            clone.querySelectorAll('#mb-overlay, #mb-drop-marker, #mb-devtools-hover-box, #mb-comment-pins, #mb-comment-target-box, #mockbird-presentation-styles, #mockbird-presentation-runtime, #mockbird-runtime-script, #mockbird-runtime-style, #mockbird-dynamic-tokens, #mockbird-tailwind-config, #mockbird-tailwind-script, [data-mb-injected-action], #mockbird-screen-css, #mockbird-screen-js, #mock-toast, #mock-live').forEach(function (n) { n.remove(); });
             clone.querySelectorAll('.mb-hover, .mb-selected, .mb-editing').forEach(function (n) {
               n.classList.remove('mb-hover', 'mb-selected', 'mb-editing');
             });
@@ -573,16 +580,240 @@ const CANVAS_RUNTIME = `
           return '';
         }
 
-        function buildSelector(target) {
-          if (!target || target === document.body) return '';
-          const tag = target.tagName.toLowerCase();
-          const id = target.id ? '#' + target.id : '';
-          const classes = Array.from(target.classList || [])
-            .filter(function (c) { return c.indexOf('mb-') !== 0; })
+        function cssEscapeIdent(val) {
+          if (window.CSS && typeof window.CSS.escape === 'function') return window.CSS.escape(val);
+          return String(val).replace(/([^a-zA-Z0-9_-])/g, '\\\\$1');
+        }
+
+        function buildSingleSelector(node) {
+          if (!node || node.nodeType !== 1) return '';
+          const tag = node.tagName.toLowerCase();
+          if (node.id) return tag + '#' + cssEscapeIdent(node.id);
+          const mbId = node.getAttribute('data-mb-id');
+          if (mbId) return tag + '[data-mb-id="' + mbId.replace(/"/g, '\\\\"') + '"]';
+          const cta = node.getAttribute('data-cta');
+          if (cta) return tag + '[data-cta="' + cta.replace(/"/g, '\\\\"') + '"]';
+          const act = node.getAttribute('data-action');
+          if (act) return tag + '[data-action="' + act.replace(/"/g, '\\\\"') + '"]';
+          const ov = node.getAttribute('data-overlay');
+          if (ov) return tag + '[data-overlay="' + ov.replace(/"/g, '\\\\"') + '"]';
+          const go = node.getAttribute('data-go');
+          if (go) return tag + '[data-go="' + go.replace(/"/g, '\\\\"') + '"]';
+          const classes = Array.from(node.classList || [])
+            .filter(function (c) {
+              return c.indexOf('mb-') !== 0 && !/[:\\[\\]\\/!#%]/.test(c);
+            })
             .slice(0, 2)
-            .map(function (c) { return '.' + c; })
+            .map(function (c) { return '.' + cssEscapeIdent(c); })
             .join('');
-          return tag + id + classes;
+          return tag + classes;
+        }
+
+        function buildSelector(target) {
+          if (!target || target.nodeType !== 1 || target === document.body || target === document.documentElement) return '';
+          const direct = buildSingleSelector(target);
+          try {
+            if (direct && document.querySelectorAll(direct).length === 1) return direct;
+          } catch (e) {}
+
+          const parts = [];
+          let cur = target;
+          let depth = 0;
+          while (cur && cur.nodeType === 1 && cur !== document.body && cur !== document.documentElement && depth < 4) {
+            let part = buildSingleSelector(cur);
+            if (cur.id) {
+              parts.unshift(part);
+              break;
+            }
+            const parent = cur.parentElement;
+            if (parent) {
+              const sameTagSiblings = Array.from(parent.children).filter(function (ch) {
+                return ch.tagName === cur.tagName;
+              });
+              if (sameTagSiblings.length > 1) {
+                const idx = sameTagSiblings.indexOf(cur) + 1;
+                part += ':nth-of-type(' + idx + ')';
+              }
+            }
+            parts.unshift(part);
+            const candidate = parts.join(' > ');
+            try {
+              if (document.querySelectorAll(candidate).length === 1) return candidate;
+            } catch (e) {}
+            cur = parent;
+            depth++;
+          }
+          return parts.join(' > ') || direct;
+        }
+
+        function cleanNodeOuterHtml(node) {
+          if (!node || node.nodeType !== 1) return '';
+          const clone = node.cloneNode(true);
+          if (clone.classList) clone.classList.remove('mb-selected', 'mb-hover', 'mb-editing');
+          clone.removeAttribute('contenteditable');
+          clone.removeAttribute('__mockbirddevtoolsid');
+          if (clone.querySelectorAll) {
+            clone.querySelectorAll('.mb-selected, .mb-hover, .mb-editing').forEach(function (n) {
+              n.classList.remove('mb-selected', 'mb-hover', 'mb-editing');
+            });
+            clone.querySelectorAll('[contenteditable]').forEach(function (n) {
+              n.removeAttribute('contenteditable');
+            });
+            clone.querySelectorAll('*').forEach(function (n) {
+              n.removeAttribute('__mockbirddevtoolsid');
+            });
+          }
+          return clone.outerHTML;
+        }
+
+        function resolveCommentElement(item) {
+          if (!item) return null;
+          const sel = (item.selector || item.element_mb_id || '').trim();
+          if (sel && sel !== 'canvas-element' && sel !== 'elemento' && sel !== 'tela') {
+            try {
+              const byQuery = document.querySelector(sel);
+              if (byQuery && !devtoolsExcluded(byQuery)) return byQuery;
+            } catch (e) {}
+            try {
+              const byMb = document.querySelector('[data-mb-id="' + sel.replace(/"/g, '\\\\"') + '"]') || document.getElementById(sel);
+              if (byMb && !devtoolsExcluded(byMb)) return byMb;
+            } catch (e) {}
+          }
+          const snip = (item.snippet || item.element_snippet || '').trim().replace(/…$/, '');
+          if (snip && snip.length >= 2) {
+            let best = null;
+            let bestLen = Infinity;
+            const all = document.body ? document.body.querySelectorAll('*') : [];
+            for (let i = 0; i < all.length; i++) {
+              const el = all[i];
+              if (devtoolsExcluded(el) || el.tagName === 'SCRIPT' || el.tagName === 'STYLE') continue;
+              const txt = (el.innerText || el.textContent || '').trim().replace(/\\s+/g, ' ');
+              if (txt && txt.indexOf(snip) >= 0 && txt.length < bestLen) {
+                const r = el.getBoundingClientRect();
+                if (r.width > 0 && r.height > 0) {
+                  best = el;
+                  bestLen = txt.length;
+                }
+              }
+            }
+            if (best) return best;
+          }
+          return null;
+        }
+
+        function ensureCommentLayers() {
+          if (!commentTargetBox || !commentTargetBox.isConnected) {
+            commentTargetBox = document.createElement('div');
+            commentTargetBox.id = 'mb-comment-target-box';
+            document.body.appendChild(commentTargetBox);
+          }
+          if (!commentPinsLayer || !commentPinsLayer.isConnected) {
+            commentPinsLayer = document.createElement('div');
+            commentPinsLayer.id = 'mb-comment-pins';
+            document.body.appendChild(commentPinsLayer);
+          }
+        }
+
+        function renderCommentPins() {
+          if (!document.body) return;
+          ensureCommentLayers();
+
+          // 1. Destaque do elemento alvo de comentário ativo
+          if (activeCommentSelector || activeCommentSnippet) {
+            const targetEl = resolveCommentElement({ selector: activeCommentSelector, snippet: activeCommentSnippet });
+            if (targetEl) {
+              const r = targetEl.getBoundingClientRect();
+              if (r.width > 0 && r.height > 0) {
+                commentTargetBox.style.display = 'block';
+                commentTargetBox.style.left = (r.left + window.scrollX) + 'px';
+                commentTargetBox.style.top = (r.top + window.scrollY) + 'px';
+                commentTargetBox.style.width = r.width + 'px';
+                commentTargetBox.style.height = r.height + 'px';
+                commentTargetBox.setAttribute('data-label', activeCommentSelector || targetEl.tagName.toLowerCase());
+              } else {
+                commentTargetBox.style.display = 'none';
+              }
+            } else {
+              commentTargetBox.style.display = 'none';
+            }
+          } else {
+            commentTargetBox.style.display = 'none';
+          }
+
+          // 2. Camada de pins numerados e contornos dos elementos comentados
+          commentPinsLayer.innerHTML = '';
+          if (!commentPinsList || !commentPinsList.length) return;
+
+          commentPinsList.forEach(function (c, idx) {
+            const el = resolveCommentElement(c);
+            let pinLeft = null;
+            let pinTop = null;
+
+            if (el) {
+              const r = el.getBoundingClientRect();
+              if (r.width > 0 && r.height > 0) {
+                const outline = document.createElement('div');
+                outline.className = 'mb-comment-el-outline' + (c.status === 'resolved' ? ' is-resolved' : '');
+                outline.style.left = (r.left + window.scrollX) + 'px';
+                outline.style.top = (r.top + window.scrollY) + 'px';
+                outline.style.width = r.width + 'px';
+                outline.style.height = r.height + 'px';
+                commentPinsLayer.appendChild(outline);
+
+                pinLeft = (r.left + window.scrollX + Math.max(12, Math.min(r.width - 6, r.width))) + 'px';
+                pinTop = (r.top + window.scrollY - 10) + 'px';
+              }
+            }
+
+            if (!pinLeft && typeof c.pin_x === 'number' && typeof c.pin_y === 'number') {
+              pinLeft = ((c.pin_x / 100) * Math.max(320, window.innerWidth)) + 'px';
+              pinTop = ((c.pin_y / 100) * Math.max(320, window.innerHeight)) + 'px';
+            }
+            if (!pinLeft) return;
+
+            const marker = document.createElement('div');
+            marker.className = 'mb-pin-marker' + (c.status === 'resolved' ? ' is-resolved' : '');
+            marker.style.left = pinLeft;
+            marker.style.top = pinTop;
+            marker.title = (c.element_mb_id ? '[' + c.element_mb_id + ']\\n' : '') + (c.body || '');
+
+            const badge = document.createElement('button');
+            badge.type = 'button';
+            badge.className = 'mb-pin-badge';
+            badge.textContent = String(idx + 1);
+            badge.addEventListener('click', function (ev) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              activeCommentSelector = c.element_mb_id || null;
+              activeCommentSnippet = c.element_snippet || null;
+              renderCommentPins();
+              post({
+                type: 'MOCKBIRD_COMMENT_PIN_CLICKED',
+                commentId: c.id,
+                selector: c.element_mb_id,
+                snippet: c.element_snippet
+              });
+            });
+
+            const act = document.createElement('button');
+            act.type = 'button';
+            act.className = 'mb-pin-act';
+            act.textContent = c.status === 'resolved' ? '↺' : '✓';
+            act.title = c.status === 'resolved' ? 'Reabrir comentário' : 'Marcar como resolvido';
+            act.addEventListener('click', function (ev) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              post({
+                type: 'MOCKBIRD_COMMENT_TOGGLE_RESOLVE',
+                commentId: c.id,
+                status: c.status
+              });
+            });
+
+            marker.appendChild(badge);
+            marker.appendChild(act);
+            commentPinsLayer.appendChild(marker);
+          });
         }
 
         function ensureOverlay() {
@@ -1035,15 +1266,17 @@ const CANVAS_RUNTIME = `
         }
 
         // ---------------------------------------------------------------
-        // Modo edição x interativo
+        // Modo edição x mão x interativo
         // ---------------------------------------------------------------
         function applyMode(mode) {
-          currentMode = mode === 'interactive' ? 'interactive' : 'edit';
-          document.body.classList.toggle('mb-interactive', currentMode === 'interactive');
-          document.body.classList.remove('mb-dragging');          if (inlineEditing) finishInlineEdit(false);
+          currentMode = mode === 'interactive' ? 'interactive' : (mode === 'hand' ? 'hand' : 'edit');
+          document.body.classList.toggle('mb-interactive', currentMode === 'interactive' || currentMode === 'hand');
+          document.body.classList.remove('mb-dragging');
+          if (inlineEditing) finishInlineEdit(false);
           setHover(null);
-          // A seleção feita com Shift/Ctrl continua válida nos dois modos.
+          // A seleção feita com Shift/Ctrl continua válida nos modos.
           positionOverlay();
+          renderCommentPins();
         }
 
         // ---------------------------------------------------------------
@@ -1054,7 +1287,7 @@ const CANVAS_RUNTIME = `
         }, true);
 
         document.addEventListener('pointerover', function (e) {
-          if (devtoolsInspectActive) {
+          if (devtoolsInspectActive || commentPickActive) {
             const node = e.target;
             if (node && node.nodeType === 1 && !devtoolsExcluded(node)) {
               devtoolsHoverHighlight(devtoolsNodeId(node));
@@ -1072,6 +1305,13 @@ const CANVAS_RUNTIME = `
         });
 
         // Destino de um clique no modo mock: data-go ou link para outra tela.
+        function realMockApi(name) {
+          // O fallback window.Mock do v2 expõe a mesma API, mas só reage a
+          // data-action; atributos declarativos (data-go/toast/overlay/close)
+          // continuam sendo tratados aqui. Só o mock.js do corpus v1 assume tudo.
+          return Boolean(window.Mock && !window.Mock.__isFallback && typeof window.Mock[name] === 'function');
+        }
+
         function mockTarget(node) {
           if (!node || !node.closest) return null;
           // Se o elemento clicado (ou ancestral imediato) possui data-overlay, data-action ou data-close,
@@ -1079,7 +1319,7 @@ const CANVAS_RUNTIME = `
           const actionOrOverlay = node.closest('[data-overlay], [data-action], [data-close]');
           const goEl = node.closest('[data-go]');
           if (goEl) {
-            if (window.Mock && typeof window.Mock.go === 'function') return null;
+            if (realMockApi('go')) return null;
             const value = (goEl.getAttribute('data-go') || '').trim();
             if (value && value !== '#') return { kind: 'screen', target: value };
           }
@@ -1105,8 +1345,10 @@ const CANVAS_RUNTIME = `
             return { kind: 'anchor', target: href };
           }
           // Contrato Mockbird v1: links <a href="09-novo-chat.html"> relativos ao mesmo canvas (sem '/')
-          // são gatilhos de modal (Mock.overlay), não navegação de página.
-          if (window.Mock && typeof window.Mock.overlay === 'function') {
+          // são gatilhos de modal (Mock.overlay), não navegação de página. O fallback
+          // window.Mock instalado pelo v2 também tem overlay(), mas ele só abre alvos
+          // por id/data-mb-id — links .html continuam navegando entre telas.
+          if (realMockApi('overlay')) {
             const fileOnly = href.split(/[?#]/)[0];
             if (/\\.html?$/i.test(fileOnly) && fileOnly.indexOf('/') < 0 && fileOnly.indexOf('\\\\') < 0) {
               return null;
@@ -1152,6 +1394,41 @@ const CANVAS_RUNTIME = `
             devtoolsStyles(devtoolsNodeId(picked));
             return;
           }
+          if (commentPickActive) {
+            e.preventDefault();
+            e.stopPropagation();
+            commentPickActive = false;
+            document.body.style.cursor = '';
+            devtoolsHoverHighlight(null);
+            let picked = e.target;
+            if (!picked || picked.nodeType !== 1 || devtoolsExcluded(picked)) {
+              picked = document.body;
+            }
+            if (picked.closest && picked.closest('svg')) {
+              picked = picked.closest('button, a, [data-mb-id]') || picked.closest('svg') || picked;
+            }
+            const sel = buildSelector(picked);
+            const snip = extractSnippet(picked);
+            const r = picked.getBoundingClientRect();
+            const pinX = Math.max(0, Math.min(100, Number((((r.left + r.width / 2) / Math.max(1, window.innerWidth)) * 100).toFixed(2))));
+            const pinY = Math.max(0, Math.min(100, Number((((r.top + r.height / 2) / Math.max(1, window.innerHeight)) * 100).toFixed(2))));
+            activeCommentSelector = sel;
+            activeCommentSnippet = snip;
+            selectElement(picked);
+            renderCommentPins();
+            post({
+              type: 'MOCKBIRD_COMMENT_ELEMENT_PICKED',
+              target: {
+                mbId: picked.getAttribute('data-mb-id') || picked.id || picked.tagName.toLowerCase(),
+                tag: picked.tagName.toLowerCase(),
+                selector: sel,
+                snippet: snip,
+                pinX: pinX,
+                pinY: pinY
+              }
+            });
+            return;
+          }
           if (inlineEditing || suppressClick || isOverlayTarget(e.target)) return;
 
           const target = e.target.closest('[data-mb-id]') || e.target;
@@ -1172,14 +1449,14 @@ const CANVAS_RUNTIME = `
 
           // Ações interativas: data-toast
           const toastEl = e.target.closest('[data-toast]');
-          if (toastEl && !(window.Mock && typeof window.Mock.toast === 'function')) {
+          if (toastEl && !realMockApi('toast')) {
             const msg = toastEl.getAttribute('data-toast');
             if (msg) post({ type: 'MOCKBIRD_TOAST', message: msg });
           }
 
           // Ações interativas: data-overlay (abrir modal)
           const overlayTrigger = e.target.closest('[data-overlay]');
-          if (overlayTrigger && !(window.Mock && typeof window.Mock.overlay === 'function')) {
+          if (overlayTrigger && !realMockApi('overlay')) {
             const overlayAttr = overlayTrigger.getAttribute('data-overlay');
             if (overlayAttr) {
               const cleanId = overlayAttr.replace(/^#/, '');
@@ -1198,7 +1475,7 @@ const CANVAS_RUNTIME = `
 
           // Ações interativas: data-close (fechar modal)
           const closeTrigger = e.target.closest('[data-close]');
-          if (closeTrigger && !(window.Mock && typeof window.Mock.close === 'function' && closeTrigger.closest('.mock-overlay'))) {
+          if (closeTrigger && !(realMockApi('close') && closeTrigger.closest('.mock-overlay'))) {
             const modalEl = closeTrigger.closest('[data-mb-id*="modal"], [data-mb-id*="overlay"], [role="dialog"], .fixed');
             if (modalEl) {
               e.preventDefault();
@@ -1293,25 +1570,34 @@ const CANVAS_RUNTIME = `
           e.preventDefault();
           e.stopPropagation();
           const exactNode = (e.target && e.target.nodeType === 1 && !devtoolsExcluded(e.target)) ? e.target : null;
-          const target = e.target.closest('[data-mb-id]') ||
-            (exactNode && exactNode !== document.body && exactNode !== document.documentElement ? exactNode : null);
+          const target = (exactNode && exactNode !== document.body && exactNode !== document.documentElement)
+            ? exactNode
+            : (e.target && e.target.closest ? e.target.closest('[data-mb-id]') : null);
 
           if (target) {
-            if (currentMode === 'edit' && selectedEls.indexOf(target) < 0) selectElement(target);
-            const inspectNode = exactNode || target;
+            let inspectNode = exactNode || target;
+            if (inspectNode.closest && inspectNode.closest('svg')) {
+              inspectNode = inspectNode.closest('button, a, [data-mb-id]') || inspectNode.closest('svg') || inspectNode;
+            }
+            if (selectedEls.indexOf(inspectNode) < 0) selectElement(inspectNode);
             devtoolsSelectedNode = inspectNode;
+            const r = inspectNode.getBoundingClientRect();
+            const pinX = Math.max(0, Math.min(100, Number((((r.left + r.width / 2) / Math.max(1, window.innerWidth)) * 100).toFixed(2))));
+            const pinY = Math.max(0, Math.min(100, Number((((r.top + r.height / 2) / Math.max(1, window.innerHeight)) * 100).toFixed(2))));
             post({
               type: 'MOCKBIRD_CONTEXT_MENU',
               kind: 'element',
               clientX: e.clientX,
               clientY: e.clientY,
               target: {
-                mbId: target.getAttribute('data-mb-id') || target.tagName.toLowerCase(),
+                mbId: inspectNode.getAttribute('data-mb-id') || inspectNode.id || inspectNode.tagName.toLowerCase(),
                 tag: inspectNode.tagName.toLowerCase(),
                 selector: buildSelector(inspectNode),
                 snippet: extractSnippet(inspectNode),
-                outerHtml: inspectNode.outerHTML,
-                devtoolsNodeId: devtoolsNodeId(inspectNode)
+                outerHtml: cleanNodeOuterHtml(inspectNode),
+                devtoolsNodeId: devtoolsNodeId(inspectNode),
+                pinX: pinX,
+                pinY: pinY
               }
             });
           } else {
@@ -1358,8 +1644,14 @@ const CANVAS_RUNTIME = `
           }
         });
 
-        document.addEventListener('scroll', positionOverlay, true);
-        window.addEventListener('resize', positionOverlay);
+        document.addEventListener('scroll', function () {
+          positionOverlay();
+          renderCommentPins();
+        }, true);
+        window.addEventListener('resize', function () {
+          positionOverlay();
+          renderCommentPins();
+        });
         document.addEventListener('dragstart', function (e) {
           if (currentMode === 'edit' || e.shiftKey) e.preventDefault();
         }, true);
@@ -1590,8 +1882,47 @@ const CANVAS_RUNTIME = `
 
           if (ev.data.type === 'MOCKBIRD_SELECT_BY_MB_ID') {
             var targetMbId = ev.data.mbId;
-            var elToSelect = document.querySelector('[data-mb-id="' + targetMbId + '"]') || document.getElementById(targetMbId);
+            var targetSel = ev.data.selector;
+            var elToSelect = null;
+            if (targetSel) {
+              try { elToSelect = document.querySelector(targetSel); } catch (err) {}
+            }
+            if (!elToSelect && targetMbId) {
+              elToSelect = document.querySelector('[data-mb-id="' + targetMbId + '"]') || document.getElementById(targetMbId);
+            }
             if (elToSelect) selectElement(elToSelect);
+            return;
+          }
+
+          if (ev.data.type === 'MOCKBIRD_SET_COMMENTS') {
+            commentPinsList = Array.isArray(ev.data.comments) ? ev.data.comments : [];
+            if (ev.data.activeTarget !== undefined) {
+              activeCommentSelector = ev.data.activeTarget ? ev.data.activeTarget.selector : null;
+              activeCommentSnippet = ev.data.activeTarget ? ev.data.activeTarget.snippet : null;
+            }
+            renderCommentPins();
+            return;
+          }
+
+          if (ev.data.type === 'MOCKBIRD_HIGHLIGHT_COMMENT_ELEMENT') {
+            activeCommentSelector = ev.data.selector || null;
+            activeCommentSnippet = ev.data.snippet || null;
+            var foundEl = resolveCommentElement({ selector: activeCommentSelector, snippet: activeCommentSnippet });
+            if (foundEl) {
+              if (ev.data.scrollIntoView !== false) {
+                try { foundEl.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' }); } catch (e) {}
+              }
+              selectElement(foundEl);
+            }
+            renderCommentPins();
+            setTimeout(renderCommentPins, 250);
+            return;
+          }
+
+          if (ev.data.type === 'MOCKBIRD_PICK_COMMENT_ELEMENT_MODE') {
+            commentPickActive = Boolean(ev.data.active);
+            document.body.style.cursor = commentPickActive ? 'crosshair' : '';
+            if (!commentPickActive) devtoolsHoverHighlight(null);
             return;
           }
 
@@ -2076,6 +2407,108 @@ const CANVAS_RUNTIME = `
           pointer-events: none;
           box-shadow: 0 0 0 1px rgba(94, 106, 210, 0.5);
           display: none;
+        }
+        #mb-comment-target-box {
+          position: absolute;
+          z-index: 2147483001;
+          pointer-events: none;
+          display: none;
+          box-sizing: border-box;
+          border: 2px dashed #06b6d4;
+          background: rgba(6, 182, 212, 0.08);
+          box-shadow: 0 0 0 3px rgba(6, 182, 212, 0.18);
+          border-radius: 4px;
+          transition: all 120ms ease;
+        }
+        #mb-comment-target-box::before {
+          content: "🎯 " attr(data-label);
+          position: absolute;
+          top: -22px;
+          left: -2px;
+          background: #0891b2;
+          color: #ffffff;
+          font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+          font-size: 10px;
+          font-weight: 700;
+          padding: 2px 6px;
+          border-radius: 4px;
+          white-space: nowrap;
+          max-width: 280px;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          box-shadow: 0 2px 6px rgba(0,0,0,0.35);
+        }
+        #mb-comment-pins {
+          position: absolute;
+          left: 0;
+          top: 0;
+          width: 0;
+          height: 0;
+          z-index: 2147483002;
+          pointer-events: none;
+        }
+        .mb-comment-el-outline {
+          position: absolute;
+          pointer-events: none;
+          box-sizing: border-box;
+          border: 1.5px dashed rgba(245, 158, 11, 0.75);
+          background: rgba(245, 158, 11, 0.04);
+          border-radius: 4px;
+        }
+        .mb-comment-el-outline.is-resolved {
+          border-color: rgba(16, 185, 129, 0.45);
+          background: transparent;
+        }
+        .mb-pin-marker {
+          position: absolute;
+          transform: translate(-50%, -50%);
+          display: inline-flex;
+          align-items: center;
+          gap: 2px;
+          pointer-events: auto;
+          z-index: 2147483003;
+        }
+        .mb-pin-badge {
+          width: 22px;
+          height: 22px;
+          border-radius: 999px;
+          border: 2px solid #ffffff;
+          background: #f59e0b;
+          color: #09090b;
+          font-family: system-ui, -apple-system, sans-serif;
+          font-size: 11px;
+          font-weight: 800;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          cursor: pointer;
+          box-shadow: 0 2px 8px rgba(0,0,0,0.45);
+          padding: 0;
+          line-height: 1;
+        }
+        .mb-pin-marker.is-resolved .mb-pin-badge {
+          background: #10b981;
+          color: #ffffff;
+          opacity: 0.85;
+        }
+        .mb-pin-act {
+          display: none;
+          width: 20px;
+          height: 20px;
+          border-radius: 999px;
+          border: 1px solid rgba(255,255,255,0.25);
+          background: #18181b;
+          color: #10b981;
+          font-size: 11px;
+          font-weight: 700;
+          align-items: center;
+          justify-content: center;
+          cursor: pointer;
+          box-shadow: 0 2px 6px rgba(0,0,0,0.45);
+          padding: 0;
+        }
+        .mb-pin-marker:hover .mb-pin-act {
+          display: inline-flex;
         }
       </style>
 `;

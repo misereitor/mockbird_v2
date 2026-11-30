@@ -68,6 +68,26 @@ export interface CanvasEditorHandle {
   captureScreenshot: () => Promise<string>;
   patchElement?: (html: string, target?: { mbId?: string; selector?: string }) => void;
   applyScenario?: (data: Record<string, any>) => void;
+  pickCommentElement?: (active: boolean) => void;
+  highlightCommentElement?: (selector?: string, snippet?: string) => void;
+}
+
+export interface CommentTargetInfo {
+  selector: string;
+  snippet?: string;
+  pinX?: number;
+  pinY?: number;
+  mbId?: string;
+}
+
+export interface CanvasCommentPin {
+  id: string;
+  element_mb_id: string;
+  element_snippet?: string;
+  pin_x?: number;
+  pin_y?: number;
+  body: string;
+  status: string;
 }
 
 interface CanvasEditorProps {
@@ -81,7 +101,12 @@ interface CanvasEditorProps {
   height?: number;
   onElementSelected?: (el: SelectedElementInfo | null) => void;
   onRequestOpenTab?: (tab: 'visual' | 'code' | 'comments' | 'ai' | 'blocks') => void;
-  onNewCommentOnElement?: (selector: string, snippet?: string) => void;
+  onNewCommentOnElement?: (selector: string, snippet?: string, pin?: { pinX?: number; pinY?: number }) => void;
+  comments?: CanvasCommentPin[];
+  commentTarget?: CommentTargetInfo | null;
+  onCommentElementPicked?: (target: CommentTargetInfo) => void;
+  onCommentPinClicked?: (commentId: string) => void;
+  onCommentToggleResolve?: (commentId: string, status: string) => void;
   /** Clique em link/`data-go` no modo mock: navegar para outra tela. */
   onNavigate?: (target: string, external?: boolean) => void;
   /** Desfazer/refazer vindos do Ctrl+Z dentro do canvas. */
@@ -106,6 +131,9 @@ interface ContextMenuState {
     selector: string;
     snippet: string;
     devtoolsNodeId?: string;
+    outerHtml?: string;
+    pinX?: number;
+    pinY?: number;
   };
 }
 
@@ -133,6 +161,11 @@ export const CanvasEditor = forwardRef<CanvasEditorHandle, CanvasEditorProps>(({
   onElementSelected,
   onRequestOpenTab,
   onNewCommentOnElement,
+  comments,
+  commentTarget,
+  onCommentElementPicked,
+  onCommentPinClicked,
+  onCommentToggleResolve,
   onNavigate,
   onUndo,
   onRedo,
@@ -208,6 +241,35 @@ export const CanvasEditor = forwardRef<CanvasEditorHandle, CanvasEditorProps>(({
     syncMode();
   }, [syncMode, docVersion]);
 
+  // Envia ao iframe os comentários (pins numerados) e o elemento-alvo atual.
+  const syncComments = useCallback(() => {
+    iframeRef.current?.contentWindow?.postMessage({
+      type: 'MOCKBIRD_SET_COMMENTS',
+      comments: (comments || []).map((c) => ({
+        id: c.id,
+        element_mb_id: c.element_mb_id,
+        element_snippet: c.element_snippet,
+        pin_x: c.pin_x,
+        pin_y: c.pin_y,
+        body: c.body,
+        status: c.status,
+      })),
+      activeTarget: commentTarget
+        ? { selector: commentTarget.selector, snippet: commentTarget.snippet }
+        : null,
+    }, '*');
+  }, [comments, commentTarget]);
+
+  useEffect(() => {
+    syncComments();
+  }, [syncComments, docVersion]);
+
+  const handleIframeLoad = useCallback(() => {
+    syncMode();
+    syncComments();
+    setTimeout(syncComments, 350);
+  }, [syncMode, syncComments]);
+
   // Fit: ajusta o frame à área disponível centralizado
   const fitToScreen = useCallback(() => {
     const el = containerRef.current;
@@ -256,6 +318,19 @@ export const CanvasEditor = forwardRef<CanvasEditorHandle, CanvasEditorProps>(({
       iframeRef.current?.contentWindow?.postMessage({
         type: 'MOCKBIRD_UPDATE_ATTRIBUTES',
         attributes,
+      }, '*');
+    },
+    pickCommentElement: (active: boolean) => {
+      iframeRef.current?.contentWindow?.postMessage({
+        type: 'MOCKBIRD_PICK_COMMENT_ELEMENT_MODE',
+        active,
+      }, '*');
+    },
+    highlightCommentElement: (selector?: string, snippet?: string) => {
+      iframeRef.current?.contentWindow?.postMessage({
+        type: 'MOCKBIRD_HIGHLIGHT_COMMENT_ELEMENT',
+        selector,
+        snippet,
       }, '*');
     },
     selectByMbId: (mbId: string) => {
@@ -401,6 +476,19 @@ export const CanvasEditor = forwardRef<CanvasEditorHandle, CanvasEditorProps>(({
       } else if (e.data.type === 'MOCKBIRD_DEVTOOLS_TOGGLE_DEVICE') {
         setCanvasWidth((prev) => (prev <= 430 ? 1440 : 393));
         setCanvasHeight((prev) => (prev <= 860 && canvasWidth <= 430 ? 900 : 852));
+      } else if (e.data.type === 'MOCKBIRD_COMMENT_ELEMENT_PICKED') {
+        const t = e.data.target || {};
+        onCommentElementPicked?.({
+          selector: t.selector || t.mbId || '',
+          snippet: t.snippet,
+          pinX: t.pinX,
+          pinY: t.pinY,
+          mbId: t.mbId,
+        });
+      } else if (e.data.type === 'MOCKBIRD_COMMENT_PIN_CLICKED') {
+        onCommentPinClicked?.(String(e.data.commentId));
+      } else if (e.data.type === 'MOCKBIRD_COMMENT_TOGGLE_RESOLVE') {
+        onCommentToggleResolve?.(String(e.data.commentId), String(e.data.status));
       } else if (e.data.type === 'MOCKBIRD_CONTEXT_MENU') {
         // O iframe disparou contextmenu. Converte as coordenadas do iframe para coordenadas da janela
         const iframe = iframeRef.current;
@@ -421,7 +509,7 @@ export const CanvasEditor = forwardRef<CanvasEditorHandle, CanvasEditorProps>(({
 
     window.addEventListener('message', handleMsg);
     return () => window.removeEventListener('message', handleMsg);
-  }, [onHtmlChange, onElementSelected, scale, closeContextMenu, onNavigate, onUndo, onRedo, zoomAtPoint, onToggleDevTools, onInspectInDevTools, canvasWidth]);
+  }, [onHtmlChange, onElementSelected, scale, closeContextMenu, onNavigate, onUndo, onRedo, zoomAtPoint, onToggleDevTools, onInspectInDevTools, canvasWidth, onCommentElementPicked, onCommentPinClicked, onCommentToggleResolve]);
 
   // Listener para barra de espaço (Modo Mão / Pan rápido)
   useEffect(() => {
@@ -599,35 +687,72 @@ export const CanvasEditor = forwardRef<CanvasEditorHandle, CanvasEditorProps>(({
     setTimeout(() => setCopiedNotification(null), 1800);
   };
 
-  const handleCopySelector = () => {
-    const sel = ctxMenu.target?.selector || selectedTag;
-    if (sel) {
-      navigator.clipboard.writeText(sel);
-      notifyCopied('Seletor copiado!');
+  // navigator.clipboard só existe em contexto seguro (https/localhost); em http://IP
+  // cai no fallback com textarea + execCommand.
+  const writeClipboard = async (text: string): Promise<boolean> => {
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {
+      /* cai no fallback */
     }
-    closeContextMenu();
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.top = '-1000px';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    }
   };
 
-  const handleCopyHtml = () => {
-    const onResponse = (ev: MessageEvent) => {
+  const handleCopySelector = async () => {
+    const sel = ctxMenu.target?.selector || selectedTag;
+    closeContextMenu();
+    if (!sel) {
+      notifyCopied('Nenhum seletor disponível');
+      return;
+    }
+    const ok = await writeClipboard(sel);
+    notifyCopied(ok ? 'Seletor CSS copiado!' : 'Não foi possível copiar');
+  };
+
+  const handleCopyHtml = async () => {
+    const html = ctxMenu.target?.outerHtml;
+    closeContextMenu();
+    if (html) {
+      const ok = await writeClipboard(html);
+      notifyCopied(ok ? 'HTML copiado!' : 'Não foi possível copiar');
+      return;
+    }
+    const onResponse = async (ev: MessageEvent) => {
       if (ev.source !== iframeRef.current?.contentWindow) return;
       if (ev.data?.type === 'MOCKBIRD_OUTER_HTML_RESPONSE') {
         window.removeEventListener('message', onResponse);
-        navigator.clipboard.writeText(ev.data.html || '');
-        notifyCopied('HTML copiado!');
+        const ok = await writeClipboard(ev.data.html || '');
+        notifyCopied(ok ? 'HTML copiado!' : 'Não foi possível copiar');
       }
     };
     window.addEventListener('message', onResponse);
     iframeRef.current?.contentWindow?.postMessage({ type: 'MOCKBIRD_REQUEST_OUTER_HTML' }, '*');
-    closeContextMenu();
   };
 
   const handleComment = () => {
     const sel = ctxMenu.target?.selector || selectedTag || 'elemento';
     const snip = ctxMenu.target?.snippet;
+    const pin = { pinX: ctxMenu.target?.pinX, pinY: ctxMenu.target?.pinY };
     closeContextMenu();
     if (onNewCommentOnElement) {
-      onNewCommentOnElement(sel, snip);
+      onNewCommentOnElement(sel, snip, pin);
     } else if (onRequestOpenTab) {
       onRequestOpenTab('comments');
     }
@@ -647,6 +772,37 @@ export const CanvasEditor = forwardRef<CanvasEditorHandle, CanvasEditorProps>(({
     closeContextMenu();
     iframeRef.current?.contentWindow?.postMessage({ type }, '*');
   };
+
+  const ModeSwitcher = () => (
+    <div className="flex flex-col gap-0.5">
+      <div className="px-2.5 py-1 text-[10px] uppercase font-semibold text-slate-500 tracking-wider">
+        Modo atual
+      </div>
+      {([
+        { id: 'edit', label: 'Editar', icon: MousePointer },
+        { id: 'hand', label: 'Mão', icon: Hand },
+        { id: 'interactive', label: 'Interagir', icon: MousePointerClick },
+      ] as const).map(({ id, label, icon: Icon }) => (
+        <button
+          key={id}
+          type="button"
+          role="menuitemradio"
+          aria-checked={canvasMode === id}
+          onClick={() => {
+            setCanvasMode(id);
+            closeContextMenu();
+          }}
+          className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-left transition-colors ${
+            canvasMode === id ? 'bg-mockbird-blue/20 text-mockbird-cyan font-semibold' : 'hover:bg-mockbird-card text-slate-300'
+          }`}
+        >
+          <Icon size={14} />
+          <span className="flex-1">{label}</span>
+          {canvasMode === id && <span className="text-[10px]">●</span>}
+        </button>
+      ))}
+    </div>
+  );
 
   return (
     <div className="flex-1 flex h-full overflow-hidden relative select-none">
@@ -674,9 +830,10 @@ export const CanvasEditor = forwardRef<CanvasEditorHandle, CanvasEditorProps>(({
           backgroundSize: '22px 22px',
         }}
       >
+        <div className="absolute top-4 left-4 right-4 z-20 flex items-start gap-2 pointer-events-none">
         {/* Barra da seleção: ações em grupo, inclusive com vários elementos */}
         {selectionCount > 0 && (
-          <div className="absolute top-4 left-4 z-20 flex items-center gap-1 p-1 rounded-lg bg-mockbird-surface/95 border border-mockbird-border shadow-panel backdrop-blur-md text-xs">
+          <div className="pointer-events-auto shrink-0 flex items-center gap-1 p-1 rounded-lg bg-mockbird-surface/95 border border-mockbird-border shadow-panel backdrop-blur-md text-xs">
             <span className="px-2 py-1 font-medium text-slate-200 whitespace-nowrap">
               {selectionCount === 1 ? '1 elemento' : `${selectionCount} elementos`}
             </span>
@@ -713,7 +870,7 @@ export const CanvasEditor = forwardRef<CanvasEditorHandle, CanvasEditorProps>(({
 
         {/* Trilha de Breadcrumbs (Ancestrais do Elemento Selecionado) */}
         {selectedMbId && breadcrumbs.length > 0 && (
-          <div className="absolute top-4 left-44 z-20 hidden md:flex items-center gap-1 py-1 px-2.5 rounded-lg bg-mockbird-surface/95 border border-mockbird-border shadow-panel backdrop-blur-md text-xs text-slate-300 max-w-[50vw] overflow-x-auto">
+          <div className="pointer-events-auto min-w-0 hidden md:flex items-center gap-1 py-1 px-2.5 rounded-lg whitespace-nowrap bg-mockbird-surface/95 border border-mockbird-border shadow-panel backdrop-blur-md text-xs text-slate-300 max-w-full overflow-x-auto">
             {breadcrumbs.map((crumb, idx) => {
               const isLast = idx === breadcrumbs.length - 1;
               return (
@@ -741,6 +898,8 @@ export const CanvasEditor = forwardRef<CanvasEditorHandle, CanvasEditorProps>(({
             })}
           </div>
         )}
+
+        </div>
 
         {/* Barra de Controles de Zoom Flutuante (Canto Inferior Esquerdo) */}
         <div className="absolute bottom-5 left-5 z-20 flex items-center gap-1 p-1 rounded-lg bg-mockbird-surface/95 border border-mockbird-border shadow-panel backdrop-blur-md">
@@ -894,7 +1053,7 @@ export const CanvasEditor = forwardRef<CanvasEditorHandle, CanvasEditorProps>(({
                 srcDoc={builtHtmlDoc}
                 title="Mockbird Canvas"
                 sandbox="allow-scripts allow-forms allow-modals"
-                onLoad={syncMode}
+                onLoad={handleIframeLoad}
                 className="w-full h-full border-0 bg-[#09090b]"
               />
             </div>
@@ -1044,6 +1203,8 @@ export const CanvasEditor = forwardRef<CanvasEditorHandle, CanvasEditorProps>(({
 
               <div className="h-px bg-mockbird-border my-1" />
 
+              {canvasMode === 'edit' && (
+              <>
               <button
                 type="button"
                 role="menuitem"
@@ -1087,20 +1248,10 @@ export const CanvasEditor = forwardRef<CanvasEditorHandle, CanvasEditorProps>(({
               </button>
 
               <div className="h-px bg-mockbird-border my-1" />
+              </>
+              )}
 
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setCanvasMode('interactive');
-                  closeContextMenu();
-                  iframeRef.current?.contentWindow?.postMessage({ type: 'MOCKBIRD_SET_MODE', mode: 'interactive' }, '*');
-                }}
-                className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md hover:bg-mockbird-card text-left transition-colors text-slate-300"
-              >
-                <MousePointerClick size={14} className="text-amber-400" />
-                <span>Modo Interativo (Testar página)</span>
-              </button>
+              <ModeSwitcher />
 
               <div className="px-2.5 py-1 text-[10px] text-slate-500 flex items-center justify-between">
                 <span>Botão direito da página</span>
@@ -1171,18 +1322,7 @@ export const CanvasEditor = forwardRef<CanvasEditorHandle, CanvasEditorProps>(({
 
               <div className="h-px bg-mockbird-border my-1" />
 
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setCanvasMode(canvasMode === 'edit' ? 'interactive' : 'edit');
-                  closeContextMenu();
-                }}
-                className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md hover:bg-mockbird-card text-left transition-colors text-slate-300"
-              >
-                <MousePointerClick size={14} className="text-amber-400" />
-                <span>{canvasMode === 'edit' ? 'Alternar para Modo Interativo' : 'Alternar para Modo Edição'}</span>
-              </button>
+              <ModeSwitcher />
 
               <div className="px-2.5 py-1 text-[10px] text-slate-500 flex items-center justify-between">
                 <span>Menu nativo da página</span>
