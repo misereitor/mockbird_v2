@@ -227,11 +227,316 @@ def _resolve_asset(href: str, html_path: str, files: Dict[str, bytes]) -> Option
     fallback = posixpath.normpath(href.split("?")[0].split("#")[0]).lstrip("./")
     if fallback in files:
         return fallback
+    if f"design/{fallback}" in files:
+        return f"design/{fallback}"
     return None
 
 
-def inline_assets(html: str, html_path: str, files: Dict[str, bytes]) -> str:
-    """Inlina CSS/JS locais referenciados pela tela (o srcDoc não resolve ../)."""
+def _extract_actions_map(files: Dict[str, bytes]) -> Dict[str, str]:
+    """Extrai todos os módulos de ação `actions/<id>.js` do ZIP."""
+    actions: Dict[str, str] = {}
+    for path, raw in files.items():
+        if ("/actions/" in path or path.startswith("actions/")) and path.lower().endswith(".js"):
+            stem = posixpath.splitext(posixpath.basename(path))[0]
+            actions[stem] = _decode(raw)
+    return actions
+
+
+def _find_overlay_refs(text: str, is_html: bool = True, self_basename: str = "") -> set[str]:
+    """Identifica telas referenciadas como modal/overlay (data-overlay, Mock.overlay ou <a href> local)."""
+    refs: set[str] = set()
+    for m in re.finditer(r"""data-overlay\s*=\s*["']([^"']+)["']""", text, re.IGNORECASE):
+        cleaned = m.group(1).split("?")[0].split("#")[0].strip()
+        if cleaned:
+            refs.add(cleaned)
+    for m in re.finditer(r"""Mock\.overlay\(\s*["']([^"']+)["']""", text):
+        cleaned = m.group(1).split("?")[0].split("#")[0].strip()
+        if cleaned:
+            refs.add(cleaned)
+    if is_html:
+        for m in re.finditer(r"""<a\b[^>]*\bhref\s*=\s*["']([^"']+)["'][^>]*>""", text, re.IGNORECASE):
+            tag = m.group(0)
+            href = m.group(1).split("?")[0].split("#")[0].strip()
+            if (
+                href.lower().endswith((".html", ".htm"))
+                and "/" not in href
+                and "\\" not in href
+                and href != self_basename
+            ):
+                if not any(
+                    attr in tag.lower()
+                    for attr in (
+                        "data-go",
+                        "data-overlay",
+                        "data-toast",
+                        "data-close",
+                        "data-action",
+                        "onclick",
+                        'aria-current="page"',
+                        "aria-current='page'",
+                    )
+                ):
+                    refs.add(href)
+    return refs
+
+
+def _patch_mock_js(content: str) -> str:
+    """Adapta o runtime `mock.js` do Mockbird v1 para rodar 100% dentro do iframe `srcDoc` do v2."""
+    code = content.replace("\r\n", "\n")
+
+    storage_shim = """  const __mbMemStore = (() => {
+    try {
+      if (window.name && window.name.indexOf('__MB_STATE__:') === 0) {
+        return JSON.parse(window.name.slice(13)) || {};
+      }
+    } catch {}
+    return {};
+  })();
+  function __mbSaveStore() {
+    try { window.name = '__MB_STATE__:' + JSON.stringify(__mbMemStore); } catch {}
+  }
+  const __mbStorage = {
+    getItem(k) {
+      try { return sessionStorage.getItem(k); } catch {
+        return Object.prototype.hasOwnProperty.call(__mbMemStore, k) ? __mbMemStore[k] : null;
+      }
+    },
+    setItem(k, v) {
+      try { sessionStorage.setItem(k, v); } catch {
+        __mbMemStore[k] = String(v);
+        __mbSaveStore();
+      }
+    },
+    removeItem(k) {
+      try { sessionStorage.removeItem(k); } catch {
+        delete __mbMemStore[k];
+        __mbSaveStore();
+      }
+    },
+    get length() {
+      try { return sessionStorage.length; } catch { return Object.keys(__mbMemStore).length; }
+    },
+    key(i) {
+      try { return sessionStorage.key(i); } catch { return Object.keys(__mbMemStore)[i] || null; }
+    }
+  };
+"""
+    if "'use strict'" in code:
+        code = code.replace("'use strict'", "'use strict'\n" + storage_shim, 1)
+        code = code.replace("sessionStorage.", "__mbStorage.")
+
+    # Corrige pageParts() para não ler "srcdoc" do location.pathname
+    code = code.replace(
+        "const parts = location.pathname.split('/').filter(Boolean)",
+        "const parts = (window.__MOCKBIRD_V1_PATHNAME__ || location.pathname).split('/').filter(Boolean)",
+    )
+
+    # Corrige injectActionModule(id) para carregar módulos pré-empacotados em window.__MOCKBIRD_V1_ACTIONS__
+    old_inject = """  function injectActionModule(id) {
+    return new Promise((resolve) => {
+      const script = document.createElement('script')"""
+    new_inject = """  function injectActionModule(id) {
+    if (window.__MOCKBIRD_V1_ACTIONS__ && Object.prototype.hasOwnProperty.call(window.__MOCKBIRD_V1_ACTIONS__, id)) {
+      return new Promise((resolve) => {
+        const run = () => {
+          try {
+            const srcCode = window.__MOCKBIRD_V1_ACTIONS__[id];
+            const s = document.createElement('script');
+            s.setAttribute('data-mb-injected-action', id);
+            s.textContent = '(function(){\\n' + srcCode + '\\n})();';
+            (document.head || document.documentElement).appendChild(s);
+            resolve(true);
+          } catch (err) {
+            console.error('mock: erro ao executar action module ' + id, err);
+            resolve(false);
+          }
+        };
+        if (document.readyState === 'loading') {
+          document.addEventListener('DOMContentLoaded', run, { once: true });
+        } else {
+          Promise.resolve().then(run);
+        }
+      });
+    }
+    return new Promise((resolve) => {
+      const script = document.createElement('script')"""
+    if old_inject in code:
+        code = code.replace(old_inject, new_inject, 1)
+
+    # Corrige Mock.go(file) para navegar via postMessage no Mockbird v2 e registrar navegação para o MCP
+    old_go = """    go(file) {
+      saveScroll()"""
+    new_go = """    go(file) {
+      saveScroll()
+      window.__mockbird_last_navigation = String(file || '')
+      window.__mockbird_navigated = true
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: 'MOCKBIRD_NAVIGATE', target: String(file || ''), external: false }, '*')
+        return
+      }
+      if (location.protocol === 'about:' || String(location.href).indexOf('about:') === 0) {
+        return
+      }"""
+    if old_go in code:
+        code = code.replace(old_go, new_go, 1)
+
+    # Corrige Mock.overlay(url, opts) para resolver HTML de telas pré-empacotadas em window.__MOCKBIRD_V1_SCREENS__
+    old_overlay_fetch = """      let html
+      try {
+        const response = await fetch(url, { cache: 'no-store' })
+        if (!response.ok) throw new Error('HTTP ' + response.status)
+        html = await response.text()
+      } catch {
+        window.Mock.toast(mockText().cannotOpen(url))
+        return null
+      }"""
+    new_overlay_fetch = """      let html
+      const __cleanUrl = String(url).split(/[?#]/)[0].replace(/^\\.\\//, '')
+      const __baseUrl = __cleanUrl.split(/[\\\\/]/).pop()
+      const __v1Screens = window.__MOCKBIRD_V1_SCREENS__ || {}
+      if (__v1Screens[url] || __v1Screens[__cleanUrl] || __v1Screens[__baseUrl]) {
+        html = __v1Screens[url] || __v1Screens[__cleanUrl] || __v1Screens[__baseUrl]
+      } else {
+        const __localId = __cleanUrl.replace(/^#/, '')
+        const __localEl = __localId ? (document.getElementById(__localId) || document.querySelector('[data-mb-id="' + __localId + '"]')) : null
+        if (__localEl) {
+          __localEl.hidden = false
+          __localEl.style.display = (__localEl.tagName === 'SECTION' || __localEl.tagName === 'DIV') ? 'flex' : ''
+          __localEl.classList.remove('hidden')
+          return __localEl
+        }
+        try {
+          const response = await fetch(url, { cache: 'no-store' })
+          if (!response.ok) throw new Error('HTTP ' + response.status)
+          html = await response.text()
+        } catch {
+          window.Mock.toast(mockText().cannotOpen(url))
+          return null
+        }
+      }"""
+    if old_overlay_fetch in code:
+        code = code.replace(old_overlay_fetch, new_overlay_fetch, 1)
+
+    # Adiciona suporte a Mock.presence e toggles de presença/tema da sidebar v1
+    presence_And_Theme_Addon = """
+;(function () {
+  if (window.Mock && !window.Mock.presence) {
+    window.Mock.presence = {
+      toggle() {
+        const btns = document.querySelectorAll('[data-presence-toggle]');
+        let nextOnline = false;
+        btns.forEach((btn, idx) => {
+          const isOnline = btn.getAttribute('aria-pressed') !== 'false';
+          if (idx === 0) nextOnline = !isOnline;
+          btn.setAttribute('aria-pressed', nextOnline ? 'true' : 'false');
+          const txt = btn.querySelector('.sb-avail-text');
+          if (txt) txt.textContent = nextOnline ? 'Disponível' : 'Ausente';
+          const dot = btn.querySelector('.sb-avail-dot');
+          if (dot) {
+            if (nextOnline) dot.removeAttribute('data-tone');
+            else dot.setAttribute('data-tone', 'away');
+          }
+        });
+        document.querySelectorAll('.sb-avatar-dot').forEach((dot) => {
+          if (nextOnline) dot.removeAttribute('data-tone');
+          else dot.setAttribute('data-tone', 'away');
+        });
+        if (window.Mock && typeof window.Mock.toast === 'function') {
+          window.Mock.toast(nextOnline ? 'Status alterado para Disponível' : 'Status alterado para Ausente');
+        }
+      }
+    };
+  }
+  document.addEventListener('click', (event) => {
+    const target = event.target && event.target.closest ? event.target : null;
+    if (!target) return;
+    const presBtn = target.closest('[data-presence-toggle]');
+    if (presBtn && !presBtn.hasAttribute('data-action') && window.Mock && window.Mock.presence) {
+      event.preventDefault();
+      window.Mock.presence.toggle();
+      return;
+    }
+    const themeBtn = target.closest('[data-theme-toggle]');
+    if (themeBtn && !themeBtn.hasAttribute('data-action')) {
+      event.preventDefault();
+      const htmlEl = document.documentElement;
+      const cur = htmlEl.getAttribute('data-theme') || (htmlEl.classList.contains('dark') ? 'dark' : 'light');
+      const next = cur === 'dark' ? 'light' : 'dark';
+      htmlEl.setAttribute('data-theme', next);
+      htmlEl.classList.toggle('dark', next === 'dark');
+      if (document.body) {
+        document.body.setAttribute('data-theme', next);
+        document.body.classList.toggle('dark', next === 'dark');
+      }
+      if (window.Mock && typeof window.Mock.toast === 'function') {
+        window.Mock.toast(next === 'dark' ? 'Tema escuro ativado' : 'Tema claro ativado');
+      }
+    }
+  });
+})();
+"""
+    return code + "\n" + presence_And_Theme_Addon
+
+
+def inline_assets(
+    html: str,
+    html_path: str,
+    files: Dict[str, bytes],
+    actions_map: Optional[Dict[str, str]] = None,
+    screen_id: Optional[str] = None,
+) -> str:
+    """Inlina CSS/JS locais, módulos `actions/<id>.js` e telas de overlay referenciadas pela tela."""
+    if actions_map is None:
+        actions_map = _extract_actions_map(files)
+
+    rel_v1_path = re.sub(r"^design/", "", html_path.replace("\\", "/"))
+    v1_basename = posixpath.basename(rel_v1_path)
+    v1_stem = posixpath.splitext(v1_basename)[0]
+    v1_id = screen_id or re.sub(r"^\d+[\-_]", "", v1_stem)
+
+    # Descobre transitivamente todos os módulos de ação e telas de overlay que esta tela pode abrir
+    needed_actions: set[str] = set()
+    if v1_stem in actions_map:
+        needed_actions.add(v1_stem)
+    for m in re.finditer(r"""data-action\s*=\s*["']([a-zA-Z0-9_-]+)\.""", html):
+        if m.group(1) in actions_map:
+            needed_actions.add(m.group(1))
+
+    overlays_bundle: Dict[str, str] = {}
+    queue: List[Tuple[str, str, bool]] = [(html_path, html, True)]
+    for act_name in list(needed_actions):
+        queue.append((html_path, actions_map[act_name], False))
+    visited_overlay_paths: set[str] = set()
+
+    while queue:
+        cur_path, cur_text, is_h = queue.pop(0)
+        cur_base = posixpath.basename(cur_path)
+        for ref in _find_overlay_refs(cur_text, is_h, cur_base):
+            target = _resolve_asset(ref, cur_path, files)
+            if not target or target == html_path:
+                continue
+            ov_raw = _decode(files[target])
+            ov_clean = _SCRIPT_SRC_RE.sub("", ov_raw)
+            ov_clean = re.sub(r"<script\b[^>]*>.*?</script>", "", ov_clean, flags=re.S | re.I)
+            ov_clean = _CSS_LINK_RE.sub("", ov_clean)
+            overlays_bundle[ref] = ov_clean
+            overlays_bundle[posixpath.basename(target)] = ov_clean
+            ov_rel = re.sub(r"^design/", "", target.replace("\\", "/"))
+            overlays_bundle[f"../{ov_rel}"] = ov_clean
+
+            ov_stem = posixpath.splitext(posixpath.basename(target))[0]
+            if ov_stem in actions_map and ov_stem not in needed_actions:
+                needed_actions.add(ov_stem)
+                queue.append((target, actions_map[ov_stem], False))
+            for m in re.finditer(r"""data-action\s*=\s*["']([a-zA-Z0-9_-]+)\.""", ov_clean):
+                if m.group(1) in actions_map and m.group(1) not in needed_actions:
+                    needed_actions.add(m.group(1))
+                    queue.append((target, actions_map[m.group(1)], False))
+            if target not in visited_overlay_paths:
+                visited_overlay_paths.add(target)
+                queue.append((target, ov_clean, True))
+
+    actions_bundle = {k: actions_map[k] for k in sorted(needed_actions) if k in actions_map}
 
     def replace_link(match: re.Match[str]) -> str:
         tag = match.group(0)
@@ -247,14 +552,77 @@ def inline_assets(html: str, html_path: str, files: Dict[str, bytes]) -> str:
         return f"<style>\n{_decode(files[target])}\n</style>"
 
     def replace_script(match: re.Match[str]) -> str:
-        target = _resolve_asset(match.group(1), html_path, files)
+        src_href = match.group(1)
+        target = _resolve_asset(src_href, html_path, files)
         if not target:
             return match.group(0)
-        content = _decode(files[target]).replace("</script", "<\\/script")
+        raw_js = _decode(files[target])
+        if posixpath.basename(target).lower() == "mock.js":
+            raw_js = _patch_mock_js(raw_js)
+        content = raw_js.replace("</script", "<\\/script")
         return f"<script>\n{content}\n</script>"
 
     html = _CSS_LINK_RE.sub(replace_link, html)
     html = _SCRIPT_SRC_RE.sub(replace_script, html)
+
+    # Ajusta referências a location.pathname/location.href em scripts inline do corpus v1 (ex: sidebar e login)
+    html = html.replace(
+        "var aqui = location.pathname.split('/').slice(0, -1).join('/');",
+        "var aqui = (window.__MOCKBIRD_V1_PATHNAME__ || location.pathname).split('/').slice(0, -1).join('/');",
+    )
+    html = html.replace(
+        "new URL(href, location.href)",
+        "new URL(href, window.__MOCKBIRD_V1_HREF__ || location.href)",
+    )
+    html = html.replace(
+        "window.location.href = '../atendimento/01-atendimento.html';",
+        "if (window.Mock && Mock.go) Mock.go('../atendimento/01-base.html');",
+    )
+    html = html.replace(
+        "else location.href = destino;",
+        "else if (window.Mock && Mock.go) Mock.go(destino);",
+    )
+    html = html.replace(
+        "else location.href = '01-login.html';",
+        "else if (window.Mock && Mock.go) Mock.go('01-login.html');",
+    )
+
+    # Injeta metadados da tela v1 e bundle de ações/overlays antes dos scripts executarem.
+    # Escapa '<' e '>' como \u003c e \u003e no JSON para que tags como </head>, </script>, </body>
+    # dentro das strings nunca conflitem com o parser HTML nem com o buildCanvasDoc.
+    v1_pathname = f"/design/{rel_v1_path}"
+    v1_href = f"https://mockbird.local/design/{rel_v1_path}"
+    screens_json = (
+        json.dumps(overlays_bundle, ensure_ascii=False)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+    )
+    actions_json = (
+        json.dumps(actions_bundle, ensure_ascii=False)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+    )
+    bundle_payload = (
+        f'<meta name="mockbird-v1-file" content="{rel_v1_path}" data-v1-id="{v1_id}">\n'
+        "<script id=\"mockbird-v1-bundle\">\n"
+        f"window.__MOCKBIRD_V1_FILE__ = {json.dumps(rel_v1_path)};\n"
+        f"window.__MOCKBIRD_V1_PATHNAME__ = {json.dumps(v1_pathname)};\n"
+        f"window.__MOCKBIRD_V1_HREF__ = {json.dumps(v1_href)};\n"
+        f"window.__MOCKBIRD_V1_SCREENS__ = {screens_json};\n"
+        f"window.__MOCKBIRD_V1_ACTIONS__ = {actions_json};\n"
+        "</script>\n"
+    )
+    if re.search(r"<head\b[^>]*>", html, re.IGNORECASE):
+        html = re.sub(
+            r"(<head\b[^>]*>)",
+            lambda m: m.group(1) + "\n" + bundle_payload,
+            html,
+            count=1,
+            flags=re.IGNORECASE,
+        )
+    else:
+        html = bundle_payload + html
+
     return html
 
 
@@ -264,6 +632,7 @@ def inline_assets(html: str, html_path: str, files: Dict[str, bytes]) -> str:
 def parse_design_corpus(blob: bytes) -> Dict[str, Any]:
     """Converte o ZIP do corpus v1 em canvases/telas prontos para persistir."""
     files = read_archive(blob)
+    actions_map = _extract_actions_map(files)
     canvas_files = sorted(
         path
         for path in files
@@ -279,7 +648,10 @@ def parse_design_corpus(blob: bytes) -> Dict[str, Any]:
         html_files = sorted(
             path
             for path in files
-            if path.lower().endswith(".html") and not _is_ignored_path(path)
+            if path.lower().endswith(".html")
+            and not _is_ignored_path(path)
+            and posixpath.basename(path).lower() not in {"viewer.html", "docs.html"}
+            and "/components/" not in path
         )
         if not html_files:
             raise DesignCorpusError(
@@ -304,7 +676,7 @@ def parse_design_corpus(blob: bytes) -> Dict[str, Any]:
                 is_mob = "mobile" in stem.lower()
                 w, h = (375, 812) if is_mob else (1440, 900)
                 html_raw = _decode(files[hpath])
-                html_inlined = inline_assets(html_raw, hpath, files)
+                html_inlined = inline_assets(html_raw, hpath, files, actions_map=actions_map)
                 screens.append({
                     "name": clean_name,
                     "html_content": html_inlined,
@@ -349,7 +721,13 @@ def parse_design_corpus(blob: bytes) -> Dict[str, Any]:
                     height = int(item.get("height") or 900)
                 except (TypeError, ValueError):
                     width, height = 1440, 900
-                html = inline_assets(_decode(files[html_path]), html_path, files)
+                html = inline_assets(
+                    _decode(files[html_path]),
+                    html_path,
+                    files,
+                    actions_map=actions_map,
+                    screen_id=str(item.get("id") or ""),
+                )
                 screens.append(
                     {
                         "name": str(item.get("name") or item.get("id") or posixpath.basename(html_path)),

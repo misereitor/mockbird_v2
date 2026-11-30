@@ -383,9 +383,11 @@ async def apply_design_corpus_to_project(
             screen_html = data["html_content"]
             for old_ref, new_url in imported_assets.items():
                 if old_ref in screen_html:
-                    screen_html = screen_html.replace(
-                        f'"{old_ref}"', f'"{new_url}"'
-                    ).replace(f"'{old_ref}'", f"'{new_url}'")
+                    screen_html = (
+                        screen_html.replace(f'"{old_ref}"', f'"{new_url}"')
+                        .replace(f"'{old_ref}'", f"'{new_url}'")
+                        .replace(f'\\"{old_ref}\\"', f'\\"{new_url}\\"')
+                    )
 
             s_name = data["name"][:255]
             existing_s = screens_by_name.get(s_name.lower().strip())

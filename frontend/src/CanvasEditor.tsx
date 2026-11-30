@@ -72,6 +72,8 @@ export interface CanvasEditorHandle {
 
 interface CanvasEditorProps {
   initialHtml: string;
+  cssContent?: string;
+  jsContent?: string;
   tokens: Record<string, string>;
   theme?: 'light' | 'dark';
   onHtmlChange: (newHtml: string) => void;
@@ -85,6 +87,12 @@ interface CanvasEditorProps {
   /** Desfazer/refazer vindos do Ctrl+Z dentro do canvas. */
   onUndo?: () => void;
   onRedo?: () => void;
+  pageTitle?: string;
+  currentRoute?: string;
+  activeScreenId?: string;
+  /** Abre/alterna o DevTools F12 ou inspeciona um nó específico no DevTools. */
+  onInspectInDevTools?: (devtoolsNodeId?: string, tab?: 'elements' | 'console' | 'network' | 'sources') => void;
+  onToggleDevTools?: (tab?: 'elements' | 'console' | 'network' | 'sources') => void;
 }
 
 interface ContextMenuState {
@@ -97,6 +105,7 @@ interface ContextMenuState {
     tag: string;
     selector: string;
     snippet: string;
+    devtoolsNodeId?: string;
   };
 }
 
@@ -114,6 +123,8 @@ const BROWSER_UI_HEIGHT = 145;
 
 export const CanvasEditor = forwardRef<CanvasEditorHandle, CanvasEditorProps>(({
   initialHtml,
+  cssContent,
+  jsContent,
   tokens,
   theme = 'dark',
   onHtmlChange,
@@ -125,6 +136,11 @@ export const CanvasEditor = forwardRef<CanvasEditorHandle, CanvasEditorProps>(({
   onNavigate,
   onUndo,
   onRedo,
+  pageTitle,
+  currentRoute,
+  activeScreenId,
+  onInspectInDevTools,
+  onToggleDevTools,
 }, ref) => {
   const [scale, setScale] = useState(0.75);
   const [pan, setPan] = useState({ x: 0, y: 0 });
@@ -292,8 +308,8 @@ export const CanvasEditor = forwardRef<CanvasEditorHandle, CanvasEditorProps>(({
   const initialThemeRef = useRef(theme);
   const initialTokensRef = useRef(tokens);
   const builtHtmlDoc = useMemo(
-    () => buildCanvasDoc(docHtml, initialTokensRef.current, initialThemeRef.current),
-    [docHtml, docVersion]
+    () => buildCanvasDoc(docHtml, initialTokensRef.current, initialThemeRef.current, cssContent, jsContent),
+    [docHtml, docVersion, cssContent, jsContent]
   );
 
   useEffect(() => {
@@ -376,6 +392,15 @@ export const CanvasEditor = forwardRef<CanvasEditorHandle, CanvasEditorProps>(({
             y: Math.round(prev.y - e.data.deltaY),
           }));
         }
+      } else if (e.data.type === 'MOCKBIRD_TOGGLE_DEVTOOLS') {
+        onToggleDevTools?.(e.data.tab);
+      } else if (e.data.type === 'MOCKBIRD_DEVTOOLS_INSPECT_SHORTCUT') {
+        if (e.data.active) {
+          onInspectInDevTools?.(undefined, 'elements');
+        }
+      } else if (e.data.type === 'MOCKBIRD_DEVTOOLS_TOGGLE_DEVICE') {
+        setCanvasWidth((prev) => (prev <= 430 ? 1440 : 393));
+        setCanvasHeight((prev) => (prev <= 860 && canvasWidth <= 430 ? 900 : 852));
       } else if (e.data.type === 'MOCKBIRD_CONTEXT_MENU') {
         // O iframe disparou contextmenu. Converte as coordenadas do iframe para coordenadas da janela
         const iframe = iframeRef.current;
@@ -396,7 +421,7 @@ export const CanvasEditor = forwardRef<CanvasEditorHandle, CanvasEditorProps>(({
 
     window.addEventListener('message', handleMsg);
     return () => window.removeEventListener('message', handleMsg);
-  }, [onHtmlChange, onElementSelected, scale, closeContextMenu, onNavigate, onUndo, onRedo, zoomAtPoint]);
+  }, [onHtmlChange, onElementSelected, scale, closeContextMenu, onNavigate, onUndo, onRedo, zoomAtPoint, onToggleDevTools, onInspectInDevTools, canvasWidth]);
 
   // Listener para barra de espaço (Modo Mão / Pan rápido)
   useEffect(() => {
@@ -609,8 +634,13 @@ export const CanvasEditor = forwardRef<CanvasEditorHandle, CanvasEditorProps>(({
   };
 
   const handleInspect = () => {
+    const dtNodeId = ctxMenu.target?.devtoolsNodeId;
     closeContextMenu();
-    if (onRequestOpenTab) onRequestOpenTab('visual');
+    if (onInspectInDevTools) {
+      onInspectInDevTools(dtNodeId, 'elements');
+    } else if (onRequestOpenTab) {
+      onRequestOpenTab('visual');
+    }
   };
 
   const handleAction = (type: string) => {
@@ -829,6 +859,9 @@ export const CanvasEditor = forwardRef<CanvasEditorHandle, CanvasEditorProps>(({
             onZoom={(nextZoom) => setScale(Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, nextZoom)))}
             onFitToScreen={fitToScreen}
             navigationEvent={navigationEvent}
+            pageTitle={pageTitle}
+            currentRoute={currentRoute}
+            activeScreenId={activeScreenId}
           />
 
           {/* Área do conteúdo: só o DOM recebe a largura emulada. A janela do
@@ -970,8 +1003,21 @@ export const CanvasEditor = forwardRef<CanvasEditorHandle, CanvasEditorProps>(({
                 onClick={handleInspect}
                 className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md hover:bg-mockbird-card text-left transition-colors"
               >
+                <Code2 size={14} className="text-[#8ab4f8]" />
+                <span>Inspecionar (DevTools F12)</span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  closeContextMenu();
+                  if (onRequestOpenTab) onRequestOpenTab('visual');
+                }}
+                className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md hover:bg-mockbird-card text-left transition-colors"
+              >
                 <Sliders size={14} />
-                <span>Inspecionar estilos</span>
+                <span>Painel de propriedades visuais</span>
               </button>
 
               <div className="h-px bg-mockbird-border my-1" />

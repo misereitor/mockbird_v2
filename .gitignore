@@ -50,3 +50,4 @@ backend/assets_storage/
 # Harness state (ulw plans/ledger/evidence)
 .omo/
 .claude/
+tmp/

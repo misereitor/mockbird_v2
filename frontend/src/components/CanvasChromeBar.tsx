@@ -29,6 +29,8 @@ export interface CanvasChromeBarProps {
   onFitToScreen?: () => void;
   navigationEvent?: { target: string; id: number };
   pageTitle?: string;
+  currentRoute?: string;
+  activeScreenId?: string;
 }
 
 const DEVICES = {
@@ -59,19 +61,13 @@ export function CanvasChromeBar({
   onZoom,
   onFitToScreen,
   navigationEvent,
-  pageTitle = 'Mockbird Preview'
+  pageTitle = 'Mockbird Preview',
+  currentRoute,
+  activeScreenId,
 }: CanvasChromeBarProps) {
-  const initialHistory: string[] = (() => {
-    try {
-      const saved = sessionStorage.getItem('mockbird-canvas-history');
-      return saved ? (JSON.parse(saved) as string[]) : ['mockbird://tela'];
-    } catch {
-      return ['mockbird://tela'];
-    }
-  })();
-  const historyRef = useRef<string[]>(initialHistory);
+  const [url, setUrl] = useState<string>(currentRoute || 'mockbird://tela');
+  const historyRef = useRef<string[]>([currentRoute || 'mockbird://tela']);
   const historyIndexRef = useRef(0);
-  const [url, setUrl] = useState<string>(initialHistory[initialHistory.length - 1] || 'mockbird://tela');
   const [device, setDevice] = useState('desktop');
   const [network, setNetwork] = useState<NetworkProfile>('off');
   const [, setHistoryVersion] = useState(0);
@@ -80,29 +76,26 @@ export function CanvasChromeBar({
   const barWidth = chromeWidth ?? width;
   const compact = barWidth < COMPACT_BELOW;
 
+  // Sincroniza a barra de endereço com a tela ativa real
   useEffect(() => {
-    try {
-      const savedIndex = sessionStorage.getItem('mockbird-canvas-history-index');
-      if (savedIndex) {
-        historyIndexRef.current = Math.min(
-          historyRef.current.length - 1,
-          Math.max(0, Number(savedIndex))
-        );
+    if (currentRoute) {
+      setUrl(currentRoute);
+      const currentHistoryItem = historyRef.current[historyIndexRef.current];
+      if (
+        historyRef.current.length === 1 &&
+        (historyRef.current[0] === 'mockbird://tela' || !historyRef.current[0])
+      ) {
+        historyRef.current = [currentRoute];
+        historyIndexRef.current = 0;
+      } else if (currentHistoryItem !== currentRoute) {
+        const history = historyRef.current.slice(0, historyIndexRef.current + 1);
+        history.push(currentRoute);
+        historyRef.current = history;
+        historyIndexRef.current = history.length - 1;
       }
-    } catch {
-      // Ignora erro em contexto de sandbox
+      setHistoryVersion((v) => v + 1);
     }
-    setUrl((current) => current || 'mockbird://tela');
-  }, []);
-
-  const persistHistory = () => {
-    try {
-      sessionStorage.setItem('mockbird-canvas-history', JSON.stringify(historyRef.current));
-      sessionStorage.setItem('mockbird-canvas-history-index', String(historyIndexRef.current));
-    } catch {
-      // Ignora erro
-    }
-  };
+  }, [currentRoute, activeScreenId]);
 
   useEffect(() => {
     if (navigationEvent) {
@@ -124,7 +117,6 @@ export function CanvasChromeBar({
     historyIndexRef.current = history.length - 1;
     setUrl(value);
     setHistoryVersion((version) => version + 1);
-    persistHistory();
     onNavigate(value);
   };
 
@@ -135,7 +127,6 @@ export function CanvasChromeBar({
     const target = historyRef.current[next];
     setUrl(target);
     setHistoryVersion((version) => version + 1);
-    persistHistory();
     onNavigate(target);
   };
 
@@ -170,7 +161,7 @@ export function CanvasChromeBar({
           {/* Aba Ativa do Google Chrome */}
           <div className="flex items-center gap-2 px-3 py-1.5 rounded-t-lg bg-[#292a2d] text-white text-xs font-medium max-w-[220px] shadow-sm border-t border-x border-[#3c4043] relative group">
             <Globe size={13} className="text-[#8ab4f8] shrink-0" />
-            <span className="truncate text-[11px] tracking-tight">{pageTitle}</span>
+            <span data-testid="chrome-tab-title" className="truncate text-[11px] tracking-tight">{pageTitle}</span>
             <button
               type="button"
               className="p-0.5 rounded-full hover:bg-white/10 text-slate-400 hover:text-white transition"
@@ -250,7 +241,7 @@ export function CanvasChromeBar({
             role="searchbox"
             aria-label="URL"
             value={url}
-            placeholder="mockbird://tela"
+            placeholder={currentRoute || 'mockbird://tela'}
             onChange={(event) => setUrl(event.target.value)}
             onKeyDown={(event) => {
               if (event.key === 'Enter') navigate(url);

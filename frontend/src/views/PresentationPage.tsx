@@ -14,10 +14,12 @@ import {
   Maximize2, 
   Minimize2,
   MoreVertical,
-  RotateCw
+  RotateCw,
+  Code2
 } from 'lucide-react';
 import { resolveScreenIndex } from '../lib/mockNav';
-import { applyThemeToHtml } from '../lib/canvasDoc';
+import { buildCanvasDoc } from '../lib/canvasDoc';
+import { DevToolsDock } from '../components/DevToolsDock';
 import {
   PresentationError,
   fetchGuestComments,
@@ -77,6 +79,10 @@ export const PresentationPage: React.FC<PresentationPageProps> = ({ source, onBa
   const [currentScenarioIndex, setCurrentScenarioIndex] = useState(0);
   const [showSettingsMenu, setShowSettingsMenu] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [showDevTools, setShowDevTools] = useState(false);
+  const [devToolsDockPosition, setDevToolsDockPosition] = useState<'right' | 'bottom'>('right');
+  const [devToolsInitialTab, setDevToolsInitialTab] = useState<'elements' | 'console' | 'network' | 'sources'>('elements');
+  const [devToolsTargetNodeId, setDevToolsTargetNodeId] = useState<string | null>(null);
   const iframeRef = useRef<HTMLIFrameElement>(null);
 
   // Estados de Responsividade e Device Mode na Apresentação (Fiel ao Chrome DevTools)
@@ -201,7 +207,7 @@ export const PresentationPage: React.FC<PresentationPageProps> = ({ source, onBa
     loadPresentation();
   }, [loadPresentation]);
 
-  // Listener para eventos interativos no iframe
+  // Listener para eventos interativos no iframe + DevTools F12
   useEffect(() => {
     const handleMsg = (ev: MessageEvent) => {
       if (ev.source !== iframeRef.current?.contentWindow) return;
@@ -215,11 +221,50 @@ export const PresentationPage: React.FC<PresentationPageProps> = ({ source, onBa
         if (idx >= 0) {
           setCurrentScreenIndex(idx);
         }
+      } else if (ev.data?.type === 'MOCKBIRD_TOGGLE_DEVTOOLS') {
+        if (ev.data.tab) {
+          setDevToolsInitialTab(ev.data.tab);
+          setShowDevTools(true);
+        } else {
+          setShowDevTools((v) => !v);
+        }
+      } else if (ev.data?.type === 'MOCKBIRD_DEVTOOLS_INSPECT_SHORTCUT') {
+        if (ev.data.active) {
+          setDevToolsInitialTab('elements');
+          setShowDevTools(true);
+        }
+      } else if (ev.data?.type === 'MOCKBIRD_CONTEXT_MENU' && ev.data?.target?.devtoolsNodeId) {
+        setDevToolsTargetNodeId(ev.data.target.devtoolsNodeId);
+        setDevToolsInitialTab('elements');
+        setShowDevTools(true);
       }
     };
     window.addEventListener('message', handleMsg);
     return () => window.removeEventListener('message', handleMsg);
   }, [projectData?.screens]);
+
+  // Atalho F12 / Ctrl+Shift+I / Ctrl+Shift+C no Modo Apresentação
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const mod = e.ctrlKey || e.metaKey;
+      if (e.key === 'F12' || (mod && e.shiftKey && (e.key === 'I' || e.key === 'i' || e.key === 'J' || e.key === 'j'))) {
+        e.preventDefault();
+        if (e.key === 'J' || e.key === 'j') {
+          setDevToolsInitialTab('console');
+          setShowDevTools(true);
+        } else {
+          setShowDevTools((v) => !v);
+        }
+      } else if (mod && e.shiftKey && (e.key === 'C' || e.key === 'c')) {
+        e.preventDefault();
+        setDevToolsInitialTab('elements');
+        setShowDevTools(true);
+        iframeRef.current?.contentWindow?.postMessage({ type: 'MOCKBIRD_DEVTOOLS_INSPECT_MODE', active: true }, '*');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   // Injeta HTML e scripts interativos na tela do CEO
   const activeScreen = projectData?.screens?.[currentScreenIndex];
@@ -300,285 +345,17 @@ export const PresentationPage: React.FC<PresentationPageProps> = ({ source, onBa
     }
   }, [currentScenarioIndex, projectData?.scenarios]);
 
-  // Gera HTML e Mock Runtime isolado declarativamente para renderizar via srcDoc
+  // Gera HTML com runtime completo (interativo + DevTools F12)
   const htmlDoc = useMemo(() => {
     if (!activeScreen) return '';
-    const cssVars = Object.entries(resolvedTokens)
-      .map(([k, v]) => `--${k}: ${v};`)
-      .join('\n');
-
-    const activeScenario = projectData?.scenarios?.[currentScenarioIndex];
-    const scenarioJsonStr = JSON.stringify(activeScenario?.data || {});
-
-    const runtimeJs = `
-      var initialData = ${scenarioJsonStr};
-
-      function post(payload) {
-        window.parent.postMessage(payload, '*');
-      }
-
-      function getNestedValue(obj, path) {
-        if (!obj || !path) return undefined;
-        var parts = path.split('.');
-        var cur = obj;
-        for (var i = 0; i < parts.length; i++) {
-          if (cur == null) return undefined;
-          cur = cur[parts[i]];
-        }
-        return cur;
-      }
-
-      function evaluateCondition(obj, cond) {
-        if (!cond) return true;
-        if (cond.indexOf('!=') >= 0) {
-          var p = cond.split('!=');
-          return String(getNestedValue(obj, p[0].trim())) !== p[1].trim();
-        }
-        if (cond.indexOf('=') >= 0) {
-          var p = cond.split('=');
-          return String(getNestedValue(obj, p[0].trim())) === p[1].trim();
-        }
-        var val = getNestedValue(obj, cond.trim());
-        return !!val;
-      }
-
-      function applyMockData(data) {
-        if (!data || typeof data !== 'object') return;
-        window.__MOCK_DATA__ = data;
-        document.querySelectorAll('[data-mock]').forEach(function(el) {
-          var path = el.getAttribute('data-mock');
-          if (!path) return;
-          var val = getNestedValue(data, path);
-          if (val !== undefined && val !== null) {
-            if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') el.value = String(val);
-            else el.innerText = String(val);
-          }
-        });
-        document.querySelectorAll('[data-mock-show]').forEach(function(el) {
-          var cond = el.getAttribute('data-mock-show');
-          el.style.display = evaluateCondition(data, cond) ? '' : 'none';
-        });
-        document.querySelectorAll('[data-mock-hide]').forEach(function(el) {
-          var cond = el.getAttribute('data-mock-hide');
-          el.style.display = evaluateCondition(data, cond) ? 'none' : '';
-        });
-        document.querySelectorAll('[data-mock-list]').forEach(function(container) {
-          var listKey = container.getAttribute('data-mock-list');
-          var items = getNestedValue(data, listKey);
-          if (!Array.isArray(items)) return;
-          if (!container._mockTemplate) {
-            var firstChild = container.firstElementChild;
-            if (!firstChild) return;
-            container._mockTemplate = firstChild.cloneNode(true);
-          }
-          container.innerHTML = '';
-          if (items.length === 0) return;
-          items.forEach(function(item) {
-            var clone = container._mockTemplate.cloneNode(true);
-            if (typeof item === 'object' && item !== null) {
-              clone.querySelectorAll('[data-mock-item]').forEach(function(itemEl) {
-                var prop = itemEl.getAttribute('data-mock-item');
-                var val = item[prop];
-                if (val !== undefined && val !== null) itemEl.innerText = String(val);
-              });
-            } else {
-              clone.innerText = String(item);
-            }
-            container.appendChild(clone);
-          });
-        });
-      }
-
-      function mockTarget(node) {
-        if (!node || !node.closest) return null;
-        const goEl = node.closest('[data-go]');
-        if (goEl) {
-          const value = (goEl.getAttribute('data-go') || '').trim();
-          if (value && value !== '#') return { kind: 'screen', target: value };
-        }
-        const link = node.closest('a[href]');
-        if (!link || link.hasAttribute('download')) return null;
-        const href = (link.getAttribute('href') || '').trim();
-        if (!href || href === '#' || href.indexOf('javascript:') === 0) return null;
-        if (/^[a-z][a-z0-9+.-]*:/i.test(href) || href.indexOf('//') === 0) {
-          return { kind: 'external', target: href };
-        }
-        if (href.charAt(0) === '#' && href.charAt(1) !== '/') {
-          return { kind: 'anchor', target: href };
-        }
-        return { kind: 'screen', target: href };
-      }
-
-      function scrollToAnchor(hash) {
-        var id = String(hash || '').replace(/^#/, '');
-        try { id = decodeURIComponent(id); } catch (err) {}
-        if (!id) return false;
-        var el = document.getElementById(id) ||
-          document.getElementsByName(id)[0] ||
-          document.querySelector("[data-mb-id='" + id + "']");
-        if (!el) return false;
-        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        return true;
-      }
-
-      document.addEventListener('click', (e) => {
-        // Toast
-        const toastEl = e.target.closest('[data-toast]');
-        if (toastEl) {
-          const msg = toastEl.getAttribute('data-toast');
-          if (msg) post({ type: 'MOCK_TOAST', message: msg });
-        }
-
-        // Modal Overlay: abrir
-        const overlayBtn = e.target.closest('[data-overlay]');
-        if (overlayBtn) {
-          const id = overlayBtn.getAttribute('data-overlay');
-          if (id) {
-            const targetModal = document.getElementById(id) ||
-              document.querySelector('[data-mb-id=\"' + id + '\"]') ||
-              document.querySelector('[data-mb-id*=\"' + id + '\"]');
-            if (targetModal) {
-              e.preventDefault();
-              targetModal.style.display = 'flex';
-              targetModal.classList.remove('hidden');
-              return;
-            }
-          }
-        }
-
-        // Modal Overlay: fechar
-        const closeBtn = e.target.closest('[data-close]');
-        if (closeBtn) {
-          const modal = closeBtn.closest('[data-mb-id*=\"modal\"], [data-mb-id*=\"overlay\"], [role=\"dialog\"], .fixed');
-          if (modal) {
-            e.preventDefault();
-            modal.style.display = 'none';
-            return;
-          }
-        }
-
-        // Navegação entre telas
-        const nav = mockTarget(e.target);
-        if (nav) {
-          e.preventDefault();
-          if (nav.kind === 'anchor' && scrollToAnchor(nav.target)) return;
-          if (nav.kind === 'screen' || nav.kind === 'anchor') {
-            post({ type: 'MOCKBIRD_NAVIGATE', target: nav.target });
-          } else if (nav.target) {
-            window.open(nav.target, '_blank');
-          }
-        }
-      });
-
-      // Envio de formulário navega para tela destino
-      document.addEventListener('submit', (e) => {
-        e.preventDefault();
-        const form = e.target;
-        if (!form || !form.getAttribute) return;
-        const go = (form.getAttribute('data-go') || form.getAttribute('action') || '').trim();
-        if (go && go !== '#' && go.indexOf('javascript:') !== 0) {
-          post({ type: 'MOCKBIRD_NAVIGATE', target: go });
-        }
-      });
-
-      window.addEventListener('message', function(ev) {
-        if (!ev.data) return;
-        if (ev.data.type === 'MOCKBIRD_APPLY_SCENARIO') {
-          applyMockData(ev.data.data);
-          return;
-        }
-        if (ev.data.type === 'MOCKBIRD_SET_THEME') {
-          var theme = ev.data.theme || 'dark';
-          document.documentElement.setAttribute('data-theme', theme);
-          document.documentElement.style.colorScheme = theme;
-          if (theme === 'dark') {
-            document.documentElement.classList.add('dark');
-            if (document.body) document.body.classList.add('dark');
-          } else {
-            document.documentElement.classList.remove('dark');
-            if (document.body) document.body.classList.remove('dark');
-          }
-          if (ev.data.tokens) {
-            var themeTokens = ev.data.tokens;
-            var dynStyle = document.getElementById('mockbird-dynamic-tokens');
-            if (!dynStyle) {
-              dynStyle = document.createElement('style');
-              dynStyle.id = 'mockbird-dynamic-tokens';
-              document.head.appendChild(dynStyle);
-            }
-            var cssRules = Object.keys(themeTokens).map(function(k) {
-              return '--' + k + ': ' + themeTokens[k] + ';';
-            }).join(' ');
-            dynStyle.textContent = ':root, [data-theme="' + theme + '"], html, body { ' + cssRules + ' }';
-          }
-          return;
-        }
-      });
-
-      if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', function() { applyMockData(initialData); });
-      } else {
-        applyMockData(initialData);
-      }
-    `;
-
-    const injectedStyles = `
-      <style id=\"mockbird-presentation-styles\">
-        :root {
-          ${cssVars}
-        }
-        html {
-          width: 100%;
-          min-height: 100%;
-          color-scheme: ${presentationTheme};
-        }
-        body {
-          margin: 0;
-          padding: 0;
-          width: 100%;
-          min-height: 100%;
-          background-color: var(--color-bg, ${presentationTheme === 'light' ? '#ffffff' : '#09090b'});
-          color: var(--color-text, ${presentationTheme === 'light' ? '#0f172a' : '#f8fafc'});
-        }
-        a[href], [data-go], [data-overlay], [data-close] {
-          cursor: pointer;
-        }
-      </style>
-    `;
-
-    const fullRuntimeScript = `<script id=\"mockbird-presentation-runtime\">${runtimeJs}</script>`;
-    const raw = applyThemeToHtml((activeScreen.html_content || '').trim(), presentationTheme);
-    const hasTailwind = raw.includes('cdn.tailwindcss.com');
-    const tailwindTag = hasTailwind ? '' : '<script id=\"mockbird-tailwind-config\">window.tailwind = { config: { darkMode: \"class\" } };</script><script id=\"mockbird-tailwind-script\" src=\"https://cdn.tailwindcss.com\"></script>';
-
-    if (raw.toLowerCase().includes('<!doctype') || raw.toLowerCase().includes('<html')) {
-      let doc = raw;
-      if (doc.includes('</head>')) {
-        doc = doc.replace('</head>', `${tailwindTag}${injectedStyles}${fullRuntimeScript}</head>`);
-      } else {
-        doc = `${tailwindTag}${injectedStyles}${fullRuntimeScript}${doc}`;
-      }
-      return doc;
-    }
-
-    return `
-      <!doctype html>
-      <html lang=\"pt-BR\" data-theme=\"${presentationTheme}\" class=\"${presentationTheme === 'dark' ? 'dark' : ''}\" style=\"color-scheme: ${presentationTheme};\">
-        <head>
-          <meta charset=\"utf-8\" />
-          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />
-          ${tailwindTag}
-          ${injectedStyles}
-        </head>
-        <body>
-          <div id=\"mockbird-root\" style=\"width: 100%; min-height: 100vh;\">
-            ${raw}
-          </div>
-          ${fullRuntimeScript}
-        </body>
-      </html>
-    `;
-  }, [activeScreen, resolvedTokens]);
+    return buildCanvasDoc(
+      activeScreen.html_content || '',
+      resolvedTokens,
+      presentationTheme,
+      activeScreen.css_content,
+      activeScreen.js_content
+    );
+  }, [activeScreen, resolvedTokens, presentationTheme]);
 
   if (needsPassword) {
     return (
@@ -786,6 +563,19 @@ export const PresentationPage: React.FC<PresentationPageProps> = ({ source, onBa
         </div>
 
         <div className="flex items-center gap-1.5">
+          {/* Botão DevTools F12 */}
+          <button
+            onClick={() => setShowDevTools((v) => !v)}
+            className={`p-1.5 rounded-md transition flex items-center gap-1 text-xs ${
+              showDevTools ? 'bg-sky-500/20 text-mockbird-cyan border border-sky-500/30' : 'text-slate-400 hover:text-white hover:bg-white/5'
+            }`}
+            title="Alternar DevTools (F12)"
+            aria-label="DevTools"
+          >
+            <Code2 size={14} />
+            <span className="hidden lg:inline text-[11px]">F12</span>
+          </button>
+
           {/* Alternar Tema Light / Dark */}
           <button
             onClick={() => setPresentationTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
@@ -869,7 +659,8 @@ export const PresentationPage: React.FC<PresentationPageProps> = ({ source, onBa
         </div>
       </div>
 
-      {/* Frame de Apresentação com Suporte a Responsividade e Device Frames */}
+      {/* Frame de Apresentação + DevTools acoplado */}
+      <div className={`flex-1 flex ${devToolsDockPosition === 'right' ? 'flex-row' : 'flex-col'} min-w-0 min-h-0 relative overflow-hidden`}>
       <div 
         ref={viewportContainerRef}
         className={`flex-1 w-full min-h-0 relative ${
@@ -881,8 +672,18 @@ export const PresentationPage: React.FC<PresentationPageProps> = ({ source, onBa
         {deviceKey === 'responsive' ? (
           <iframe
             ref={iframeRef}
+            data-mockbird-canvas="frame"
             title={activeScreen?.name || 'Apresentação'}
             srcDoc={htmlDoc}
+            onLoad={() => {
+              const activeScenario = projectData?.scenarios?.[currentScenarioIndex];
+              if (activeScenario && iframeRef.current?.contentWindow) {
+                iframeRef.current.contentWindow.postMessage({
+                  type: 'MOCKBIRD_APPLY_SCENARIO',
+                  data: activeScenario.data || {},
+                }, '*');
+              }
+            }}
             sandbox="allow-scripts allow-forms allow-modals"
             className="absolute inset-0 w-full h-full border-0 block"
           />
@@ -903,8 +704,18 @@ export const PresentationPage: React.FC<PresentationPageProps> = ({ source, onBa
             >
               <iframe
                 ref={iframeRef}
+                data-mockbird-canvas="frame"
                 title={activeScreen?.name || 'Apresentação'}
                 srcDoc={htmlDoc}
+                onLoad={() => {
+                  const activeScenario = projectData?.scenarios?.[currentScenarioIndex];
+                  if (activeScenario && iframeRef.current?.contentWindow) {
+                    iframeRef.current.contentWindow.postMessage({
+                      type: 'MOCKBIRD_APPLY_SCENARIO',
+                      data: activeScenario.data || {},
+                    }, '*');
+                  }
+                }}
                 sandbox="allow-scripts allow-forms allow-modals"
                 className="w-full h-full border-0 block"
               />
@@ -918,6 +729,20 @@ export const PresentationPage: React.FC<PresentationPageProps> = ({ source, onBa
             </div>
           </div>
         )}
+      </div>
+      {showDevTools && (
+        <DevToolsDock
+          dockPosition={devToolsDockPosition}
+          onDockChange={(pos) => setDevToolsDockPosition(pos)}
+          onClose={() => setShowDevTools(false)}
+          initialTab={devToolsInitialTab}
+          targetNodeId={devToolsTargetNodeId}
+          screenKey={activeScreen?.id}
+          onToggleDeviceToolbar={() => {
+            handleDeviceSelect(deviceKey === 'responsive' ? 'iphone16' : 'responsive');
+          }}
+        />
+      )}
       </div>
 
       {commentsEnabled && commentsOpen && (

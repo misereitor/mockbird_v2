@@ -34,13 +34,28 @@ const CANVAS_RUNTIME = `
         let devtoolsNodeCounter = 0;
         let devtoolsHoverBox = null;
         let devtoolsInspectActive = false;
+        let devtoolsSelectedNode = null;
+        let devtoolsNetworkCounter = 0;
 
         function post(payload) {
           window.parent.postMessage(payload, '*');
         }
 
         function devtoolsText(value) {
-          try { return typeof value === 'string' ? value : JSON.stringify(value); } catch (e) { return String(value); }
+          if (value === undefined) return 'undefined';
+          if (value === null) return 'null';
+          if (typeof value === 'function') return value.toString();
+          if (value instanceof Error) return (value.name || 'Error') + ': ' + value.message + (value.stack ? '\\n' + value.stack : '');
+          if (value && value.nodeType === 1) {
+            const idStr = value.id ? '#' + value.id : '';
+            const cls = value.className && typeof value.className === 'string' ? '.' + value.className.trim().split(/\\s+/).slice(0, 2).join('.') : '';
+            return '<' + value.tagName.toLowerCase() + idStr + cls + '>';
+          }
+          try {
+            return typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+          } catch (e) {
+            return String(value);
+          }
         }
 
         function devtoolsDelay() {
@@ -48,40 +63,157 @@ const CANVAS_RUNTIME = `
         }
 
         function devtoolsLog(level, args) {
-          post({ type: 'MOCKBIRD_DEVTOOLS_CONSOLE', level: level, text: Array.prototype.map.call(args, devtoolsText).join(' ') });
+          post({
+            type: 'MOCKBIRD_DEVTOOLS_CONSOLE',
+            level: level,
+            text: Array.prototype.map.call(args, devtoolsText).join(' '),
+            timestamp: new Date().toLocaleTimeString('pt-BR', { hour12: false })
+          });
         }
 
-        function devtoolsNetwork(method, url, status, started, ok, error) {
-          post({ type: 'MOCKBIRD_DEVTOOLS_NETWORK', method: method, url: String(url), status: status || 0, duration: Math.round(performance.now() - started), ok: ok, error: error || undefined });
+        function devtoolsNetwork(info) {
+          post({
+            type: 'MOCKBIRD_DEVTOOLS_NETWORK',
+            id: info.id || ('req-' + (++devtoolsNetworkCounter)),
+            method: info.method || 'GET',
+            url: String(info.url || ''),
+            status: info.status || 0,
+            statusText: info.statusText || (info.ok ? 'OK' : (info.error ? 'Failed' : '')),
+            duration: Math.max(1, Math.round(performance.now() - (info.started || 0))),
+            ok: Boolean(info.ok),
+            error: info.error || undefined,
+            reqType: info.reqType || 'fetch',
+            requestHeaders: info.requestHeaders || {},
+            responseHeaders: info.responseHeaders || {},
+            requestBody: info.requestBody || '',
+            responseBody: info.responseBody || '',
+            size: info.size || 0
+          });
         }
 
         function devtoolsInstall() {
           if (devtoolsInstalled) return;
           devtoolsInstalled = true;
+          try {
+            Object.defineProperty(window, '$0', {
+              configurable: true,
+              get: function () { return devtoolsSelectedNode || selectedEl || document.body; }
+            });
+            if (!window.$) {
+              window.$ = function (sel) { return document.querySelector(sel); };
+            }
+            if (!window.$$) {
+              window.$$ = function (sel) { return Array.from(document.querySelectorAll(sel)); };
+            }
+          } catch (e) {}
           devtoolsOriginals = { console: {}, fetch: window.fetch, xhr: window.XMLHttpRequest, onerror: window.onerror, rejection: window.onunhandledrejection };
-          ['log', 'warn', 'error', 'info'].forEach(function (level) {
+          ['log', 'warn', 'error', 'info', 'table', 'dir'].forEach(function (level) {
+            if (!console[level]) return;
             devtoolsOriginals.console[level] = console[level];
-            console[level] = function () { devtoolsLog(level, arguments); devtoolsOriginals.console[level].apply(console, arguments); };
+            console[level] = function () {
+              devtoolsLog(level === 'table' || level === 'dir' ? 'info' : level, arguments);
+              devtoolsOriginals.console[level].apply(console, arguments);
+            };
           });
-          window.onerror = function (message, source, lineno, colno, error) { devtoolsLog('error', [message]); if (devtoolsOriginals.onerror) return devtoolsOriginals.onerror.apply(window, arguments); return false; };
-          window.onunhandledrejection = function (event) { devtoolsLog('error', ['Unhandled rejection', event.reason]); if (devtoolsOriginals.rejection) return devtoolsOriginals.rejection.call(window, event); return false; };
+          devtoolsOriginals.console.clear = console.clear;
+          console.clear = function () {
+            post({ type: 'MOCKBIRD_DEVTOOLS_CONSOLE_CLEAR' });
+            if (devtoolsOriginals.console.clear) devtoolsOriginals.console.clear.apply(console, arguments);
+          };
+          window.onerror = function (message, source, lineno, colno, error) { devtoolsLog('error', [message + (lineno ? ' (linha ' + lineno + ')' : '')]); if (devtoolsOriginals.onerror) return devtoolsOriginals.onerror.apply(window, arguments); return false; };
+          window.onunhandledrejection = function (event) { devtoolsLog('error', ['Unhandled rejection:', event.reason]); if (devtoolsOriginals.rejection) return devtoolsOriginals.rejection.call(window, event); return false; };
           if (devtoolsOriginals.fetch) {
             window.fetch = function (input, init) {
-              const method = (init && init.method) || (input && input.method) || 'GET';
-              const url = typeof input === 'string' ? input : input.url;
+              const method = ((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+              const url = typeof input === 'string' ? input : (input && input.url ? input.url : String(input));
               const started = performance.now();
               const wait = devtoolsDelay();
+              const reqHeaders = {};
+              if (init && init.headers) {
+                try {
+                  if (typeof init.headers.forEach === 'function') {
+                    init.headers.forEach(function (v, k) { reqHeaders[k] = v; });
+                  } else if (typeof init.headers === 'object') {
+                    Object.keys(init.headers).forEach(function (k) { reqHeaders[k] = String(init.headers[k]); });
+                  }
+                } catch (e) {}
+              }
+              const reqBody = init && init.body ? (typeof init.body === 'string' ? init.body : devtoolsText(init.body)) : '';
               return new Promise(function (resolve, reject) { setTimeout(function () {
-                devtoolsOriginals.fetch.call(window, input, init).then(function (response) { devtoolsNetwork(method, url, response.status, started, response.ok); resolve(response); }, function (error) { devtoolsNetwork(method, url, 0, started, false, devtoolsText(error)); reject(error); });
+                devtoolsOriginals.fetch.call(window, input, init).then(function (response) {
+                  const resHeaders = {};
+                  try {
+                    if (response.headers && typeof response.headers.forEach === 'function') {
+                      response.headers.forEach(function (v, k) { resHeaders[k] = v; });
+                    }
+                  } catch (e) {}
+                  try {
+                    const cloned = response.clone();
+                    cloned.text().then(function (txt) {
+                      devtoolsNetwork({
+                        method: method,
+                        url: url,
+                        status: response.status,
+                        statusText: response.statusText,
+                        started: started,
+                        ok: response.ok,
+                        reqType: 'fetch',
+                        requestHeaders: reqHeaders,
+                        responseHeaders: resHeaders,
+                        requestBody: reqBody,
+                        responseBody: txt.slice(0, 8000),
+                        size: txt.length
+                      });
+                    }).catch(function () {
+                      devtoolsNetwork({ method: method, url: url, status: response.status, statusText: response.statusText, started: started, ok: response.ok, reqType: 'fetch', requestHeaders: reqHeaders, responseHeaders: resHeaders, requestBody: reqBody });
+                    });
+                  } catch (e) {
+                    devtoolsNetwork({ method: method, url: url, status: response.status, statusText: response.statusText, started: started, ok: response.ok, reqType: 'fetch', requestHeaders: reqHeaders, responseHeaders: resHeaders, requestBody: reqBody });
+                  }
+                  resolve(response);
+                }, function (error) {
+                  devtoolsNetwork({ method: method, url: url, status: 0, started: started, ok: false, error: devtoolsText(error), reqType: 'fetch', requestHeaders: reqHeaders, requestBody: reqBody });
+                  reject(error);
+                });
               }, wait); });
             };
           }
           const OriginalXHR = devtoolsOriginals.xhr;
           if (OriginalXHR) {
             window.XMLHttpRequest = function () {
-              const xhr = new OriginalXHR(); const started = performance.now(); let method = 'GET'; let url = '';
-              const open = xhr.open; xhr.open = function (m, u) { method = m; url = u; return open.apply(xhr, arguments); };
-              xhr.addEventListener('loadend', function () { devtoolsNetwork(method, url, xhr.status, started, xhr.status >= 200 && xhr.status < 400); });
+              const xhr = new OriginalXHR();
+              const started = performance.now();
+              let method = 'GET';
+              let url = '';
+              let reqBody = '';
+              const reqHeaders = {};
+              const open = xhr.open;
+              xhr.open = function (m, u) { method = String(m || 'GET').toUpperCase(); url = String(u || ''); return open.apply(xhr, arguments); };
+              const setHeader = xhr.setRequestHeader;
+              if (setHeader) {
+                xhr.setRequestHeader = function (k, v) { reqHeaders[k] = v; return setHeader.apply(xhr, arguments); };
+              }
+              const send = xhr.send;
+              if (send) {
+                xhr.send = function (b) { if (b) reqBody = typeof b === 'string' ? b : devtoolsText(b); return send.apply(xhr, arguments); };
+              }
+              xhr.addEventListener('loadend', function () {
+                let respText = '';
+                try { respText = typeof xhr.responseText === 'string' ? xhr.responseText.slice(0, 8000) : ''; } catch (e) {}
+                devtoolsNetwork({
+                  method: method,
+                  url: url,
+                  status: xhr.status,
+                  statusText: xhr.statusText,
+                  started: started,
+                  ok: xhr.status >= 200 && xhr.status < 400,
+                  reqType: 'xhr',
+                  requestHeaders: reqHeaders,
+                  requestBody: reqBody,
+                  responseBody: respText,
+                  size: respText.length
+                });
+              });
               return xhr;
             };
             window.XMLHttpRequest.prototype = OriginalXHR.prototype;
@@ -109,8 +241,19 @@ const CANVAS_RUNTIME = `
         function devtoolsExcluded(node) {
           if (!node || node.nodeType !== 1) return true;
           if (node.id === 'mb-overlay' || node.id === 'mb-drop-marker' || node.id === 'mb-devtools-hover-box') return true;
-          if (node.id === 'mockbird-presentation-styles' || node.id === 'mockbird-presentation-runtime' || node.id === 'mockbird-runtime-script') return true;
+          if (node.id === 'mockbird-presentation-styles' || node.id === 'mockbird-presentation-runtime' || node.id === 'mockbird-runtime-script' || node.id === 'mockbird-runtime-style' || node.id === 'mockbird-tailwind-config' || node.id === 'mockbird-tailwind-script' || node.id === 'mockbird-dynamic-tokens') return true;
           return false;
+        }
+
+        function extractDirectText(node) {
+          if (!node) return '';
+          let direct = '';
+          Array.prototype.forEach.call(node.childNodes || [], function (child) {
+            if (child.nodeType === 3) {
+              direct += child.nodeValue || '';
+            }
+          });
+          return direct.trim().replace(/\\s+/g, ' ');
         }
 
         function devtoolsDom() {
@@ -133,7 +276,7 @@ const CANVAS_RUNTIME = `
               id: id,
               tag: node.tagName.toLowerCase(),
               attributes: {},
-              textSnippet: extractSnippet(node),
+              textSnippet: extractDirectText(node),
               parentId: parentId,
               childIds: [],
               rect: (function () {
@@ -142,7 +285,14 @@ const CANVAS_RUNTIME = `
               })()
             };
             Array.prototype.forEach.call(node.attributes, function (a) {
-              if (a.name !== '__mockbirddevtoolsid') item.attributes[a.name] = a.value;
+              if (a.name !== '__mockbirddevtoolsid') {
+                if (a.name === 'class') {
+                  const cleaned = a.value.split(/\\s+/).filter(function (c) { return c && c !== 'mb-selected' && c !== 'mb-hover' && c !== 'mb-editing'; }).join(' ');
+                  if (cleaned) item.attributes[a.name] = cleaned;
+                } else {
+                  item.attributes[a.name] = a.value;
+                }
+              }
             });
             nodes.push(item);
 
@@ -172,6 +322,11 @@ const CANVAS_RUNTIME = `
           return devtoolsHoverBox;
         }
 
+        function parsePx(val) {
+          const n = parseFloat(val);
+          return isNaN(n) ? 0 : Math.round(n * 10) / 10;
+        }
+
         function devtoolsHoverHighlight(id) {
           const box = ensureDevtoolsHoverBox();
           if (!id) {
@@ -191,39 +346,122 @@ const CANVAS_RUNTIME = `
             box.style.display = 'none';
             return;
           }
+          const cs = window.getComputedStyle(target);
+          const mt = isDocRoot ? 0 : Math.max(0, parsePx(cs.marginTop));
+          const mr = isDocRoot ? 0 : Math.max(0, parsePx(cs.marginRight));
+          const mb = isDocRoot ? 0 : Math.max(0, parsePx(cs.marginBottom));
+          const ml = isDocRoot ? 0 : Math.max(0, parsePx(cs.marginLeft));
+          const pt = isDocRoot ? 0 : Math.max(0, parsePx(cs.paddingTop));
+          const pr = isDocRoot ? 0 : Math.max(0, parsePx(cs.paddingRight));
+          const pb = isDocRoot ? 0 : Math.max(0, parsePx(cs.paddingBottom));
+          const pl = isDocRoot ? 0 : Math.max(0, parsePx(cs.paddingLeft));
+
           const tag = target.tagName.toLowerCase();
-          const idStr = target.id ? '#' + target.id : '';
+          const idStr = target.id ? '<span style="color:#f29766">#' + target.id + '</span>' : '';
           const classStr = Array.from(target.classList || [])
             .filter(function (c) { return !c.startsWith('mb-'); })
-            .slice(0, 2)
+            .slice(0, 3)
             .map(function (c) { return '.' + c; })
             .join('');
-          const label = '<' + tag + idStr + classStr + '> ' + Math.round(width) + ' × ' + Math.round(height);
+          const classHtml = classStr ? '<span style="color:#8ab4f8">' + classStr + '</span>' : '';
+          const dims = Math.round(width) + ' × ' + Math.round(height);
+
+          const left = isDocRoot ? 0 : rect.left;
+          const top = isDocRoot ? 0 : rect.top;
 
           box.style.display = 'block';
-          box.style.left = (isDocRoot ? 0 : rect.left) + 'px';
-          box.style.top = (isDocRoot ? 0 : rect.top) + 'px';
+          box.style.left = left + 'px';
+          box.style.top = top + 'px';
           box.style.width = width + 'px';
           box.style.height = height + 'px';
-          box.style.backgroundColor = 'rgba(138, 180, 248, 0.28)';
-          box.style.border = '1px solid #8ab4f8';
-          box.style.boxShadow = '0 0 0 1px rgba(138, 180, 248, 0.45)';
+          box.style.backgroundColor = 'transparent';
+          box.style.border = '1px solid rgba(111, 168, 220, 0.9)';
 
-          const isNearTop = (isDocRoot ? 0 : rect.top) < 26;
+          const isNearTop = (top - mt) < 30;
           const tipStyle = isNearTop
-            ? 'position: absolute; top: 100%; left: 0; margin-top: 3px;'
-            : 'position: absolute; bottom: 100%; left: 0; margin-bottom: 3px;';
+            ? 'position: absolute; top: calc(100% + ' + (mb + 4) + 'px); left: 0;'
+            : 'position: absolute; bottom: calc(100% + ' + (mt + 4) + 'px); left: 0;';
 
-          box.innerHTML = '<div style=\"' + tipStyle + ' background: #202124; color: #8ab4f8; border: 1px solid #3c4043; border-radius: 4px; padding: 2px 6px; font-family: monospace; font-size: 11px; font-weight: bold; white-space: nowrap; box-shadow: 0 4px 10px rgba(0,0,0,0.5); pointer-events: none; z-index: 2147483647;\">' + label + '</div>';
+          // Margin overlay (laranja Chrome: rgba(246, 178, 107, 0.35))
+          const marginOverlay = (mt || mr || mb || ml)
+            ? '<div style="position:absolute; top:' + (-mt) + 'px; left:' + (-ml) + 'px; right:' + (-mr) + 'px; bottom:' + (-mb) + 'px; border-top:' + mt + 'px solid rgba(246, 178, 107, 0.38); border-right:' + mr + 'px solid rgba(246, 178, 107, 0.38); border-bottom:' + mb + 'px solid rgba(246, 178, 107, 0.38); border-left:' + ml + 'px solid rgba(246, 178, 107, 0.38); pointer-events:none;"></div>'
+            : '';
+
+          // Padding + Content overlay (Padding verde Chrome: rgba(147, 196, 125, 0.38), Content azul Chrome: rgba(111, 168, 220, 0.38))
+          const innerOverlay = '<div style="position:absolute; inset:0; border-top:' + pt + 'px solid rgba(147, 196, 125, 0.42); border-right:' + pr + 'px solid rgba(147, 196, 125, 0.42); border-bottom:' + pb + 'px solid rgba(147, 196, 125, 0.42); border-left:' + pl + 'px solid rgba(147, 196, 125, 0.42); background: rgba(111, 168, 220, 0.35); box-sizing:border-box; pointer-events:none;"></div>';
+
+          box.innerHTML =
+            marginOverlay +
+            innerOverlay +
+            '<div style="' + tipStyle + ' background: #202124; color: #e8eaed; border: 1px solid #3c4043; border-radius: 4px; padding: 3px 7px; font-family: monospace; font-size: 11px; font-weight: 600; white-space: nowrap; box-shadow: 0 4px 12px rgba(0,0,0,0.55); pointer-events: none; z-index: 2147483647; display:flex; align-items:center; gap:6px;">' +
+              '<span><span style="color:#c586c0">' + tag + '</span>' + idStr + classHtml + '</span>' +
+              '<span style="color:#9aa0a6; font-weight:normal;">' + dims + '</span>' +
+            '</div>';
+        }
+
+        function collectMatchedCssRules(target) {
+          const rules = [];
+          if (!target || target.nodeType !== 1) return rules;
+          try {
+            Array.prototype.forEach.call(document.styleSheets || [], function (sheet, sIdx) {
+              let cssRules;
+              try {
+                cssRules = sheet.cssRules || sheet.rules;
+              } catch (e) {
+                return;
+              }
+              if (!cssRules) return;
+              const ownerNode = sheet.ownerNode;
+              if (ownerNode && (ownerNode.id === 'mockbird-runtime-style' || ownerNode.id === 'mockbird-presentation-styles')) return;
+              const sourceLabel = ownerNode && ownerNode.id
+                ? '<style#' + ownerNode.id + '>'
+                : sheet.href
+                ? sheet.href.split('/').pop()
+                : '<style>';
+
+              Array.prototype.forEach.call(cssRules, function (rule) {
+                if (rule.type !== 1 || !rule.selectorText) return;
+                if (rule.selectorText.indexOf('.mb-') >= 0 || rule.selectorText.indexOf('#mb-') >= 0) return;
+                let matched = false;
+                try {
+                  matched = target.matches(rule.selectorText);
+                } catch (e) {
+                  matched = false;
+                }
+                if (matched && rule.style && rule.style.length > 0) {
+                  const declarations = {};
+                  for (let i = 0; i < rule.style.length; i++) {
+                    const prop = rule.style[i];
+                    declarations[prop] = rule.style.getPropertyValue(prop);
+                  }
+                  if (Object.keys(declarations).length > 0) {
+                    rules.push({
+                      selector: rule.selectorText,
+                      source: sourceLabel,
+                      declarations: declarations
+                    });
+                  }
+                }
+              });
+            });
+          } catch (e) {}
+          return rules.slice(-18).reverse();
         }
 
         function devtoolsStyles(id) {
           const target = findNodeByDevtoolsId(id);
           const inlineStyles = {};
           const computedStyles = {};
+          let matchedRules = [];
+          let boxModel = null;
           let className = '';
           if (target) {
-            className = target.getAttribute('class') || '';
+            devtoolsSelectedNode = target;
+            const rawClass = target.getAttribute('class') || '';
+            className = rawClass
+              .split(/\\s+/)
+              .filter(function (c) { return c && c !== 'mb-selected' && c !== 'mb-hover' && c !== 'mb-editing'; })
+              .join(' ');
             // 1. Extrai propriedades de estilo inline
             if (target.style) {
               for (let i = 0; i < target.style.length; i++) {
@@ -231,19 +469,47 @@ const CANVAS_RUNTIME = `
                 inlineStyles[prop] = target.style.getPropertyValue(prop);
               }
             }
-            // 2. Extrai propriedades computadas completas para a aba Computed
+            // 2. Extrai propriedades computadas completas e Box Model
             const computed = window.getComputedStyle(target);
             if (computed) {
               for (let i = 0; i < computed.length; i++) {
                 computedStyles[computed[i]] = computed.getPropertyValue(computed[i]);
               }
+              const rect = target.getBoundingClientRect();
+              const bt = parsePx(computed.borderTopWidth);
+              const br = parsePx(computed.borderRightWidth);
+              const bb = parsePx(computed.borderBottomWidth);
+              const bl = parsePx(computed.borderLeftWidth);
+              const pt = parsePx(computed.paddingTop);
+              const pr = parsePx(computed.paddingRight);
+              const pb = parsePx(computed.paddingBottom);
+              const pl = parsePx(computed.paddingLeft);
+              boxModel = {
+                width: Math.max(0, Math.round(rect.width - bl - br - pl - pr)),
+                height: Math.max(0, Math.round(rect.height - bt - bb - pt - pb)),
+                margin: {
+                  top: parsePx(computed.marginTop),
+                  right: parsePx(computed.marginRight),
+                  bottom: parsePx(computed.marginBottom),
+                  left: parsePx(computed.marginLeft)
+                },
+                border: { top: bt, right: br, bottom: bb, left: bl },
+                padding: { top: pt, right: pr, bottom: pb, left: pl },
+                position: computed.position,
+                display: computed.display,
+                boxSizing: computed.boxSizing
+              };
             }
+            // 3. Regras CSS que dão match no elemento
+            matchedRules = collectMatchedCssRules(target);
           }
           post({
             type: 'MOCKBIRD_DEVTOOLS_STYLES',
             nodeId: id,
             inlineStyles: inlineStyles,
             computedStyles: computedStyles,
+            matchedRules: matchedRules,
+            boxModel: boxModel,
             className: className,
             styles: inlineStyles,
           });
@@ -269,7 +535,7 @@ const CANVAS_RUNTIME = `
             const root = document.getElementById('mockbird-root');
             if (!root) return;
             const clone = root.cloneNode(true);
-            clone.querySelectorAll('#mb-overlay, #mb-drop-marker, #mb-devtools-hover-box').forEach(function (n) { n.remove(); });
+            clone.querySelectorAll('#mb-overlay, #mb-drop-marker, #mb-devtools-hover-box, [data-mb-injected-action], #mockbird-screen-css, #mockbird-screen-js, #mock-toast, #mock-live').forEach(function (n) { n.remove(); });
             clone.querySelectorAll('.mb-hover, .mb-selected, .mb-editing').forEach(function (n) {
               n.classList.remove('mb-hover', 'mb-selected', 'mb-editing');
             });
@@ -280,7 +546,7 @@ const CANVAS_RUNTIME = `
             post({ type: 'MOCKBIRD_HTML_CHANGED', html: clone.innerHTML });
           } else {
             const clone = document.documentElement.cloneNode(true);
-            clone.querySelectorAll('#mb-overlay, #mb-drop-marker, #mb-devtools-hover-box, #mockbird-presentation-styles, #mockbird-presentation-runtime, #mockbird-runtime-script, #mockbird-runtime-style, #mockbird-dynamic-tokens, #mockbird-tailwind-config, #mockbird-tailwind-script').forEach(function (n) { n.remove(); });
+            clone.querySelectorAll('#mb-overlay, #mb-drop-marker, #mb-devtools-hover-box, #mockbird-presentation-styles, #mockbird-presentation-runtime, #mockbird-runtime-script, #mockbird-runtime-style, #mockbird-dynamic-tokens, #mockbird-tailwind-config, #mockbird-tailwind-script, [data-mb-injected-action], #mockbird-screen-css, #mockbird-screen-js, #mock-toast, #mock-live').forEach(function (n) { n.remove(); });
             clone.querySelectorAll('.mb-hover, .mb-selected, .mb-editing').forEach(function (n) {
               n.classList.remove('mb-hover', 'mb-selected', 'mb-editing');
             });
@@ -398,6 +664,7 @@ const CANVAS_RUNTIME = `
             post({ type: 'MOCKBIRD_DESELECT' });
             return;
           }
+          devtoolsSelectedNode = selectedEl;
           const computed = window.getComputedStyle(selectedEl);
           post({
             type: 'MOCKBIRD_ELEMENT_SELECTED',
@@ -440,6 +707,7 @@ const CANVAS_RUNTIME = `
 
           selectedEls = next;
           selectedEl = next.length ? next[next.length - 1] : null;
+          if (selectedEl) devtoolsSelectedNode = selectedEl;
           setHover(null);
           ensureOverlay();
           positionOverlay();
@@ -806,13 +1074,28 @@ const CANVAS_RUNTIME = `
         // Destino de um clique no modo mock: data-go ou link para outra tela.
         function mockTarget(node) {
           if (!node || !node.closest) return null;
+          // Se o elemento clicado (ou ancestral imediato) possui data-overlay, data-action ou data-close,
+          // não deve ser interceptado como navegação de página.
+          const actionOrOverlay = node.closest('[data-overlay], [data-action], [data-close]');
           const goEl = node.closest('[data-go]');
           if (goEl) {
+            if (window.Mock && typeof window.Mock.go === 'function') return null;
             const value = (goEl.getAttribute('data-go') || '').trim();
             if (value && value !== '#') return { kind: 'screen', target: value };
           }
+          if (actionOrOverlay) return null;
           const link = node.closest('a[href]');
           if (!link || link.hasAttribute('download')) return null;
+          if (
+            link.hasAttribute('data-overlay') ||
+            link.hasAttribute('data-action') ||
+            link.hasAttribute('data-close') ||
+            link.hasAttribute('data-toast') ||
+            link.hasAttribute('onclick') ||
+            typeof link.onclick === 'function'
+          ) {
+            return null;
+          }
           const href = (link.getAttribute('href') || '').trim();
           if (!href || href === '#' || href.indexOf('javascript:') === 0) return null;
           if (/^[a-z][a-z0-9+.-]*:/i.test(href) || href.indexOf('//') === 0) {
@@ -820,6 +1103,14 @@ const CANVAS_RUNTIME = `
           }
           if (href.charAt(0) === '#' && href.charAt(1) !== '/') {
             return { kind: 'anchor', target: href };
+          }
+          // Contrato Mockbird v1: links <a href="09-novo-chat.html"> relativos ao mesmo canvas (sem '/')
+          // são gatilhos de modal (Mock.overlay), não navegação de página.
+          if (window.Mock && typeof window.Mock.overlay === 'function') {
+            const fileOnly = href.split(/[?#]/)[0];
+            if (/\\.html?$/i.test(fileOnly) && fileOnly.indexOf('/') < 0 && fileOnly.indexOf('\\\\') < 0) {
+              return null;
+            }
           }
           return { kind: 'screen', target: href };
         }
@@ -847,9 +1138,18 @@ const CANVAS_RUNTIME = `
             devtoolsInspectActive = false;
             document.body.style.cursor = '';
             devtoolsHoverHighlight(null);
-            const picked = e.target.closest('[data-mb-id]') || e.target;
+            let picked = e.target;
+            if (!picked || picked.nodeType !== 1 || devtoolsExcluded(picked)) {
+              picked = document.body;
+            }
+            devtoolsSelectedNode = picked;
             selectElement(picked);
-            post({ type: 'MOCKBIRD_DEVTOOLS_INSPECT_PICKED', devtoolsNodeId: devtoolsNodeId(picked) });
+            post({
+              type: 'MOCKBIRD_DEVTOOLS_INSPECT_PICKED',
+              devtoolsNodeId: devtoolsNodeId(picked),
+              nodes: devtoolsDom()
+            });
+            devtoolsStyles(devtoolsNodeId(picked));
             return;
           }
           if (inlineEditing || suppressClick || isOverlayTarget(e.target)) return;
@@ -872,14 +1172,14 @@ const CANVAS_RUNTIME = `
 
           // Ações interativas: data-toast
           const toastEl = e.target.closest('[data-toast]');
-          if (toastEl) {
+          if (toastEl && !(window.Mock && typeof window.Mock.toast === 'function')) {
             const msg = toastEl.getAttribute('data-toast');
             if (msg) post({ type: 'MOCKBIRD_TOAST', message: msg });
           }
 
           // Ações interativas: data-overlay (abrir modal)
           const overlayTrigger = e.target.closest('[data-overlay]');
-          if (overlayTrigger) {
+          if (overlayTrigger && !(window.Mock && typeof window.Mock.overlay === 'function')) {
             const overlayAttr = overlayTrigger.getAttribute('data-overlay');
             if (overlayAttr) {
               const cleanId = overlayAttr.replace(/^#/, '');
@@ -888,6 +1188,7 @@ const CANVAS_RUNTIME = `
                 document.querySelector('[data-mb-id*="' + cleanId + '"]');
               if (modalEl) {
                 e.preventDefault();
+                modalEl.hidden = false;
                 modalEl.style.display = 'flex';
                 modalEl.classList.remove('hidden');
                 return;
@@ -897,7 +1198,7 @@ const CANVAS_RUNTIME = `
 
           // Ações interativas: data-close (fechar modal)
           const closeTrigger = e.target.closest('[data-close]');
-          if (closeTrigger) {
+          if (closeTrigger && !(window.Mock && typeof window.Mock.close === 'function' && closeTrigger.closest('.mock-overlay'))) {
             const modalEl = closeTrigger.closest('[data-mb-id*="modal"], [data-mb-id*="overlay"], [role="dialog"], .fixed');
             if (modalEl) {
               e.preventDefault();
@@ -916,17 +1217,20 @@ const CANVAS_RUNTIME = `
           if (!isCanvasNode) selectElement(null);
         }, true);
 
-        // Formulário no mock não envia nada: troca de tela via data-go ou action
+        // Formulário no mock não envia nada: deixa handlers inline/addEventListener do form
+        // rodarem primeiro e previne reload real do iframe no bubble phase.
         document.addEventListener('submit', function (e) {
+          const alreadyHandled = e.defaultPrevented;
           e.preventDefault();
-          e.stopPropagation();
+          if (alreadyHandled) return;
           const form = e.target;
           if (!form || !form.getAttribute) return;
+          if (typeof form.onsubmit === 'function' || form.hasAttribute('onsubmit')) return;
           const go = (form.getAttribute('data-go') || form.getAttribute('action') || '').trim();
           if (go && go !== '#' && go.indexOf('javascript:') !== 0) {
             post({ type: 'MOCKBIRD_NAVIGATE', target: go, external: false });
           }
-        }, true);
+        }, false);
 
         // Duplo clique: texto editável inline (Shift+duplo clique no modo mock).
         document.addEventListener('dblclick', function (e) {
@@ -984,15 +1288,18 @@ const CANVAS_RUNTIME = `
         // Botão direito / contextmenu
         document.addEventListener('contextmenu', function (e) {
           post({ type: 'MOCKBIRD_CLOSE_CONTEXT_MENU' });
-          if (currentMode === 'interactive' || e.shiftKey || e.altKey) return;
+          if (e.shiftKey || e.altKey) return;
 
           e.preventDefault();
           e.stopPropagation();
+          const exactNode = (e.target && e.target.nodeType === 1 && !devtoolsExcluded(e.target)) ? e.target : null;
           const target = e.target.closest('[data-mb-id]') ||
-            (e.target !== document.body && e.target !== document.documentElement ? e.target : null);
+            (exactNode && exactNode !== document.body && exactNode !== document.documentElement ? exactNode : null);
 
           if (target) {
-            if (selectedEls.indexOf(target) < 0) selectElement(target);
+            if (currentMode === 'edit' && selectedEls.indexOf(target) < 0) selectElement(target);
+            const inspectNode = exactNode || target;
+            devtoolsSelectedNode = inspectNode;
             post({
               type: 'MOCKBIRD_CONTEXT_MENU',
               kind: 'element',
@@ -1000,14 +1307,15 @@ const CANVAS_RUNTIME = `
               clientY: e.clientY,
               target: {
                 mbId: target.getAttribute('data-mb-id') || target.tagName.toLowerCase(),
-                tag: target.tagName.toLowerCase(),
-                selector: buildSelector(target),
-                snippet: extractSnippet(target),
-                outerHtml: target.outerHTML
+                tag: inspectNode.tagName.toLowerCase(),
+                selector: buildSelector(inspectNode),
+                snippet: extractSnippet(inspectNode),
+                outerHtml: inspectNode.outerHTML,
+                devtoolsNodeId: devtoolsNodeId(inspectNode)
               }
             });
           } else {
-            selectElement(null);
+            if (currentMode === 'edit') selectElement(null);
             post({
               type: 'MOCKBIRD_CONTEXT_MENU',
               kind: 'canvas',
@@ -1052,7 +1360,9 @@ const CANVAS_RUNTIME = `
 
         document.addEventListener('scroll', positionOverlay, true);
         window.addEventListener('resize', positionOverlay);
-        document.addEventListener('dragstart', function (e) { e.preventDefault(); }, true);
+        document.addEventListener('dragstart', function (e) {
+          if (currentMode === 'edit' || e.shiftKey) e.preventDefault();
+        }, true);
 
         // Atalhos dentro do canvas: desfazer/refazer, Esc e setas para mover.
         let nudgeTimer = null;
@@ -1065,8 +1375,34 @@ const CANVAS_RUNTIME = `
         }
 
         document.addEventListener('keydown', function (e) {
-          if (inlineEditing) return;
           const mod = e.ctrlKey || e.metaKey;
+          // Atalhos universais do DevTools (funcionam mesmo com foco dentro do iframe)
+          if (e.key === 'F12' || (mod && e.shiftKey && (e.key === 'I' || e.key === 'i' || e.key === 'J' || e.key === 'j'))) {
+            e.preventDefault();
+            e.stopPropagation();
+            post({
+              type: 'MOCKBIRD_TOGGLE_DEVTOOLS',
+              tab: (e.key === 'J' || e.key === 'j') ? 'console' : undefined
+            });
+            return;
+          }
+          if (mod && e.shiftKey && (e.key === 'C' || e.key === 'c')) {
+            e.preventDefault();
+            e.stopPropagation();
+            devtoolsInspectActive = !devtoolsInspectActive;
+            document.body.style.cursor = devtoolsInspectActive ? 'crosshair' : '';
+            if (!devtoolsInspectActive) devtoolsHoverHighlight(null);
+            post({ type: 'MOCKBIRD_DEVTOOLS_INSPECT_SHORTCUT', active: devtoolsInspectActive });
+            return;
+          }
+          if (mod && e.shiftKey && (e.key === 'M' || e.key === 'm')) {
+            e.preventDefault();
+            e.stopPropagation();
+            post({ type: 'MOCKBIRD_DEVTOOLS_TOGGLE_DEVICE' });
+            return;
+          }
+
+          if (inlineEditing) return;
 
           if (mod && (e.key === 'z' || e.key === 'Z')) {
             e.preventDefault();
@@ -1079,6 +1415,13 @@ const CANVAS_RUNTIME = `
             return;
           }
           if (e.key === 'Escape') {
+            if (devtoolsInspectActive) {
+              devtoolsInspectActive = false;
+              document.body.style.cursor = '';
+              devtoolsHoverHighlight(null);
+              post({ type: 'MOCKBIRD_DEVTOOLS_INSPECT_SHORTCUT', active: false });
+              return;
+            }
             if (selectedEls.length) setSelection([]);
             return;
           }
@@ -1333,9 +1676,111 @@ const CANVAS_RUNTIME = `
           if (ev.data.type === 'MOCKBIRD_DEVTOOLS_UPDATE_TEXT') {
             var target = findNodeByDevtoolsId(ev.data.nodeId);
             if (target) {
-              target.innerText = String(ev.data.text || '');
+              var replaced = false;
+              Array.prototype.forEach.call(target.childNodes || [], function (child) {
+                if (!replaced && child.nodeType === 3 && (child.nodeValue || '').trim()) {
+                  child.nodeValue = String(ev.data.text || '');
+                  replaced = true;
+                }
+              });
+              if (!replaced) {
+                if (target.children.length === 0) {
+                  target.textContent = String(ev.data.text || '');
+                } else {
+                  target.insertBefore(document.createTextNode(String(ev.data.text || '')), target.firstChild);
+                }
+              }
               positionOverlay();
               emitHtmlChanged();
+              post({ type: 'MOCKBIRD_DEVTOOLS_DOM_TREE', nodes: devtoolsDom() });
+            }
+            return;
+          }
+          if (ev.data.type === 'MOCKBIRD_DEVTOOLS_EDIT_OUTER_HTML') {
+            var target = findNodeByDevtoolsId(ev.data.nodeId);
+            if (target && target !== document.documentElement && target !== document.head) {
+              if (target === document.body) {
+                var rootContainer = document.getElementById('mockbird-root') || document.body;
+                rootContainer.innerHTML = String(ev.data.html || '');
+                positionOverlay();
+                emitHtmlChanged();
+                post({ type: 'MOCKBIRD_DEVTOOLS_DOM_TREE', nodes: devtoolsDom() });
+              } else {
+                var temp = document.createElement('div');
+                temp.innerHTML = String(ev.data.html || '').trim();
+                var replacement = temp.firstElementChild;
+                if (replacement) {
+                  target.replaceWith(replacement);
+                  devtoolsSelectedNode = replacement;
+                  var newId = devtoolsNodeId(replacement);
+                  positionOverlay();
+                  emitHtmlChanged();
+                  post({ type: 'MOCKBIRD_DEVTOOLS_DOM_TREE', nodes: devtoolsDom() });
+                  post({ type: 'MOCKBIRD_DEVTOOLS_INSPECT_PICKED', devtoolsNodeId: newId });
+                  devtoolsStyles(newId);
+                }
+              }
+            }
+            return;
+          }
+          if (ev.data.type === 'MOCKBIRD_DEVTOOLS_REQUEST_OUTER_HTML') {
+            var target = findNodeByDevtoolsId(ev.data.nodeId);
+            if (target) {
+              var clone = target.cloneNode(true);
+              if (clone.classList) clone.classList.remove('mb-selected', 'mb-hover', 'mb-editing');
+              if (clone.querySelectorAll) {
+                clone.querySelectorAll('#mb-overlay, #mb-drop-marker, #mb-devtools-hover-box').forEach(function (n) { n.remove(); });
+                clone.querySelectorAll('.mb-selected, .mb-hover, .mb-editing').forEach(function (n) {
+                  n.classList.remove('mb-selected', 'mb-hover', 'mb-editing');
+                });
+              }
+              var htmlOut = (target === document.body && document.getElementById('mockbird-root'))
+                ? document.getElementById('mockbird-root').innerHTML.trim()
+                : clone.outerHTML;
+              post({
+                type: 'MOCKBIRD_DEVTOOLS_NODE_OUTER_HTML',
+                nodeId: ev.data.nodeId,
+                html: htmlOut,
+                mode: ev.data.mode || 'edit'
+              });
+            }
+            return;
+          }
+          if (ev.data.type === 'MOCKBIRD_DEVTOOLS_DELETE_NODE') {
+            var target = findNodeByDevtoolsId(ev.data.nodeId);
+            if (target && target !== document.documentElement && target !== document.head && target !== document.body && target.id !== 'mockbird-root') {
+              var parent = target.parentElement;
+              target.remove();
+              if (selectedEl === target) setSelection([]);
+              positionOverlay();
+              emitHtmlChanged();
+              post({ type: 'MOCKBIRD_DEVTOOLS_DOM_TREE', nodes: devtoolsDom() });
+              if (parent) {
+                var parentId = devtoolsNodeId(parent.id === 'mockbird-root' ? document.body : parent);
+                devtoolsStyles(parentId);
+              }
+            }
+            return;
+          }
+          if (ev.data.type === 'MOCKBIRD_DEVTOOLS_DUPLICATE_NODE') {
+            var target = findNodeByDevtoolsId(ev.data.nodeId);
+            if (target && target !== document.documentElement && target !== document.head && target !== document.body && target.id !== 'mockbird-root') {
+              var clone = target.cloneNode(true);
+              if (clone.classList) clone.classList.remove('mb-selected', 'mb-hover', 'mb-editing');
+              target.after(clone);
+              positionOverlay();
+              emitHtmlChanged();
+              post({ type: 'MOCKBIRD_DEVTOOLS_DOM_TREE', nodes: devtoolsDom() });
+            }
+            return;
+          }
+          if (ev.data.type === 'MOCKBIRD_DEVTOOLS_TOGGLE_HIDE_NODE') {
+            var target = findNodeByDevtoolsId(ev.data.nodeId);
+            if (target && target.style) {
+              target.style.visibility = target.style.visibility === 'hidden' ? '' : 'hidden';
+              positionOverlay();
+              emitHtmlChanged();
+              devtoolsStyles(ev.data.nodeId);
               post({ type: 'MOCKBIRD_DEVTOOLS_DOM_TREE', nodes: devtoolsDom() });
             }
             return;
@@ -1343,6 +1788,7 @@ const CANVAS_RUNTIME = `
           if (ev.data.type === 'MOCKBIRD_DEVTOOLS_SELECT_NODE') {
             var target = findNodeByDevtoolsId(ev.data.nodeId);
             if (target) {
+              devtoolsSelectedNode = target;
               if (target !== document.body && target !== document.documentElement && target !== document.head) {
                 selectElement(target);
               }
@@ -1473,6 +1919,92 @@ const CANVAS_RUNTIME = `
           applyMode('interactive');
         }
 
+        // Fallback nativo de window.Mock para telas criadas no Mockbird v2 (ou via IA/MCP)
+        // que utilizam Mock.registerActions, Mock.toast, Mock.go, Mock.overlay, Mock.close,
+        // Mock.state ou data-action="tela.acao" sem terem o mock.js do corpus v1 embutido.
+        if (!window.Mock) {
+          var __mbFallbackActions = new Map();
+          var __mbFallbackStack = [];
+          var __mbFallbackStore = (function () {
+            try {
+              if (window.name && window.name.indexOf('__MB_STATE__:') === 0) {
+                return JSON.parse(window.name.slice(13)) || {};
+              }
+            } catch (e) {}
+            return {};
+          })();
+          function __mbSaveFallbackStore() {
+            try { window.name = '__MB_STATE__:' + JSON.stringify(__mbFallbackStore); } catch (e) {}
+          }
+          window.Mock = {
+            __isFallback: true,
+            toast: function (message) {
+              if (message) post({ type: 'MOCKBIRD_TOAST', message: String(message) });
+            },
+            go: function (file) {
+              if (file) post({ type: 'MOCKBIRD_NAVIGATE', target: String(file), external: false });
+            },
+            state: {
+              get: function (key) {
+                var k = 'mock.' + key;
+                try { return JSON.parse(sessionStorage.getItem(k) || 'null'); } catch (e) {
+                  return Object.prototype.hasOwnProperty.call(__mbFallbackStore, k) ? JSON.parse(__mbFallbackStore[k]) : null;
+                }
+              },
+              set: function (key, val) {
+                var k = 'mock.' + key;
+                var s = JSON.stringify(val);
+                try { sessionStorage.setItem(k, s); } catch (e) {
+                  __mbFallbackStore[k] = s;
+                  __mbSaveFallbackStore();
+                }
+              },
+              clear: function () {
+                __mbFallbackStore = {};
+                __mbSaveFallbackStore();
+              }
+            },
+            registerActions: function (ns, map) {
+              if (typeof ns !== 'string' || !map || typeof map !== 'object') return;
+              var cur = __mbFallbackActions.get(ns) || {};
+              Object.keys(map).forEach(function (k) {
+                if (typeof map[k] === 'function') cur[k] = map[k];
+              });
+              __mbFallbackActions.set(ns, cur);
+            },
+            loadActions: function () { return Promise.resolve(true); },
+            overlay: function (url) {
+              var cleanId = String(url || '').replace(/^#/, '');
+              var el = cleanId ? (document.getElementById(cleanId) || document.querySelector('[data-mb-id="' + cleanId + '"]')) : null;
+              if (el) {
+                el.hidden = false;
+                el.style.display = 'flex';
+                el.classList.remove('hidden');
+                __mbFallbackStack.push(el);
+                return Promise.resolve(el);
+              }
+              return Promise.resolve(null);
+            },
+            close: function () {
+              var top = __mbFallbackStack.pop();
+              if (top) {
+                top.style.display = 'none';
+                top.hidden = true;
+              }
+            }
+          };
+          document.addEventListener('click', function (ev) {
+            if (!window.Mock || !window.Mock.__isFallback || currentMode === 'edit') return;
+            var actEl = ev.target && ev.target.closest ? ev.target.closest('[data-action]') : null;
+            if (!actEl) return;
+            var name = actEl.getAttribute('data-action') || '';
+            var dot = name.indexOf('.');
+            var map = dot > 0 ? __mbFallbackActions.get(name.slice(0, dot)) : null;
+            var fn = map ? map[name.slice(dot + 1)] : null;
+            if (typeof fn === 'function') fn(ev, actEl);
+          });
+        }
+
         if (document.readyState === 'loading') {
           document.addEventListener('DOMContentLoaded', boot);
         } else {
@@ -1598,24 +2130,44 @@ export function applyThemeToHtml(html: string, theme: 'light' | 'dark' = 'dark')
 export function buildCanvasDoc(
   html: string,
   tokens: CanvasDocTokens,
-  theme: 'light' | 'dark' = 'dark'
+  theme: 'light' | 'dark' = 'dark',
+  extraCss?: string,
+  extraJs?: string
 ): string {
   const cssVars = Object.entries(tokens)
     .map(([k, v]) => `--${k}: ${v};`)
     .join('\n');
 
-  const runtime = CANVAS_RUNTIME.replace('${cssVars}', cssVars);
+  const runtime = CANVAS_RUNTIME.replace('${cssVars}', () => cssVars);
 
   const raw = applyThemeToHtml((html || '').trim(), theme);
-  const tailwindScript = '<script id="mockbird-tailwind-config">window.tailwind = { config: { darkMode: "class" } };</script><script id="mockbird-tailwind-script" src="https://cdn.tailwindcss.com"></script>';
+  const isV1Corpus =
+    raw.includes('name="mockbird-v1-file"') ||
+    raw.includes("name='mockbird-v1-file'") ||
+    raw.includes('/* mockbird:config-driven:v2 */');
+  const tailwindScript = isV1Corpus
+    ? ''
+    : '<script id="mockbird-tailwind-config">window.tailwind = { config: { darkMode: "class" } };</script><script id="mockbird-tailwind-script" src="https://cdn.tailwindcss.com"></script>';
+  const cssTag = extraCss && extraCss.trim() ? `<style id="mockbird-screen-css">\n${extraCss}\n</style>` : '';
+  const jsTag = extraJs && extraJs.trim() ? `<script id="mockbird-screen-js">\n${extraJs}\n</script>` : '';
 
   if (raw.toLowerCase().includes('<!doctype') || raw.toLowerCase().includes('<html')) {
-    if (raw.includes('</head>')) {
-      return raw.replace('</head>', `${tailwindScript}${runtime}</head>`);
-    } else if (raw.includes('</body>')) {
-      return raw.replace('</body>', `${tailwindScript}${runtime}</body>`);
+    let doc = raw;
+    if (doc.includes('</head>')) {
+      doc = doc.replace('</head>', () => `${tailwindScript}${runtime}${cssTag}</head>`);
+    } else if (doc.includes('</body>')) {
+      doc = doc.replace('</body>', () => `${tailwindScript}${runtime}${cssTag}</body>`);
+    } else {
+      doc = `${doc}\n${tailwindScript}${runtime}${cssTag}`;
     }
-    return `${raw}\n${tailwindScript}${runtime}`;
+    if (jsTag) {
+      if (doc.includes('</body>')) {
+        doc = doc.replace('</body>', () => `${jsTag}</body>`);
+      } else {
+        doc = `${doc}\n${jsTag}`;
+      }
+    }
+    return doc;
   }
 
   const isDark = theme === 'dark';
@@ -1638,11 +2190,13 @@ export function buildCanvasDoc(
               user-select: none;
             }
           </style>
+          ${cssTag}
         </head>
         <body>
           <div id="mockbird-root" style="width: 100%; min-height: 100vh;">
             ${raw || '<div class="min-h-screen flex items-center justify-center text-slate-500 font-mono text-xs">Tela vazia</div>'}
           </div>
+          ${jsTag}
         </body>
       </html>
     `;

@@ -134,18 +134,23 @@ def build_full_page_html(
 
     raw_html = (html_content or "").strip()
     is_full_doc = "<html" in raw_html.lower() or "<!doctype" in raw_html.lower()
+    is_v1_corpus = (
+        'name="mockbird-v1-file"' in raw_html
+        or "name='mockbird-v1-file'" in raw_html
+        or "/* mockbird:config-driven:v2 */" in raw_html
+    )
 
     navigation_script = """
     // Suporte a mock navigation e captura de eventos
     window.__mockbird_actions = [];
     document.addEventListener('click', function(e) {
-      var target = e.target.closest('[data-mb-nav]');
+      var target = e.target && e.target.closest ? e.target.closest('[data-mb-nav], [data-go]') : null;
       if (target) {
-        var dest = target.getAttribute('data-mb-nav');
+        var dest = target.getAttribute('data-mb-nav') || target.getAttribute('data-go');
         window.__mockbird_last_navigation = dest;
         window.__mockbird_navigated = true;
       }
-      var actionTarget = e.target.closest('[data-action], [data-mb-action], button, a');
+      var actionTarget = e.target && e.target.closest ? e.target.closest('[data-action], [data-mb-action], button, a') : null;
       if (actionTarget) {
         window.__mockbird_actions.push({
           type: 'click',
@@ -157,8 +162,9 @@ def build_full_page_html(
     }, true);
     """
 
+    tailwind_tag = "" if is_v1_corpus else '<script src="https://cdn.tailwindcss.com"></script>'
     custom_styles = f"""
-    <script src="https://cdn.tailwindcss.com"></script>
+    {tailwind_tag}
     <style>
       {token_style}
       body {{
@@ -183,10 +189,12 @@ def build_full_page_html(
     if is_full_doc:
         # Injeta estilos no <head> e scripts antes de </body> preservando a integridade
         doc = raw_html
-        if "<head>" in doc:
+        if "</head>" in doc:
+            doc = doc.replace("</head>", lambda: f"{custom_styles}</head>", 1) if False else doc.replace("</head>", f"{custom_styles}</head>", 1)
+        elif "<head>" in doc:
             doc = doc.replace("<head>", f"<head>{custom_styles}", 1)
         elif "<head " in doc:
-            doc = re.sub(r"(<head[^>]*>)", r"\1" + custom_styles, doc, count=1, flags=re.IGNORECASE)
+            doc = re.sub(r"(<head[^>]*>)", lambda m: m.group(1) + custom_styles, doc, count=1, flags=re.IGNORECASE)
         else:
             doc = f"{custom_styles}\n{doc}"
 
@@ -195,8 +203,25 @@ def build_full_page_html(
         else:
             doc = f"{doc}\n{custom_scripts}"
 
-        # Assegura atributo data-theme e classe
-        doc = re.sub(r"<html\b([^>]*)>", rf'<html\1 data-theme="{theme}" class="{theme}">', doc, count=1, flags=re.IGNORECASE)
+        # Assegura atributo data-theme e classe sem duplicar data-theme existente
+        def _patch_html_tag(m: re.Match[str]) -> str:
+            attrs = m.group(1) or ""
+            if re.search(r"data-theme\s*=\s*[\"'][^\"']*[\"']", attrs, re.IGNORECASE):
+                attrs = re.sub(r"data-theme\s*=\s*[\"'][^\"']*[\"']", f'data-theme="{theme}"', attrs, flags=re.IGNORECASE)
+            else:
+                attrs = f'{attrs} data-theme="{theme}"'
+            if re.search(r"class\s*=\s*[\"'][^\"']*[\"']", attrs, re.IGNORECASE):
+                attrs = re.sub(
+                    r"class\s*=\s*[\"']([^\"']*)[\"']",
+                    lambda cm: f'class="{cm.group(1)} {theme}"',
+                    attrs,
+                    flags=re.IGNORECASE,
+                )
+            else:
+                attrs = f'{attrs} class="{theme}"'
+            return f"<html{attrs}>"
+
+        doc = re.sub(r"<html\b([^>]*)>", _patch_html_tag, doc, count=1, flags=re.IGNORECASE)
         return doc
 
     # Fragmento HTML: envelopa em documento padrão
@@ -691,7 +716,7 @@ def audit_screen_rules(
 
     # 2. Checagem de Responsividade / Variantes
     responsive_classes = bool(re.search(r"\b(sm|md|lg|xl|2xl):[a-z0-9_-]+", html))
-    has_media_queries = "@media" in css
+    has_media_queries = "@media" in css or "@media" in html
     responsive_supported = responsive_classes or has_media_queries
     checks["responsiveness"] = {
         "status": "pass" if responsive_supported else "info",
@@ -701,7 +726,7 @@ def audit_screen_rules(
     }
 
     # 3. Interação Mínima
-    has_nav = "data-mb-nav" in html
+    has_nav = "data-mb-nav" in html or "data-go" in html or "data-overlay" in html
     has_buttons = "<button" in html.lower() or "role=\"button\"" in html.lower()
     has_inputs = "<input" in html.lower() or "<select" in html.lower()
     has_actions = "data-action" in html or "onclick=" in html
@@ -713,11 +738,14 @@ def audit_screen_rules(
         "has_actions": has_actions,
     }
 
-    # 4. Integridade Estrutural
+    # 4. Integridade Estrutural (ignora strings dentro de <script>, <style> e comentários HTML)
+    markup_only = re.sub(r"<script\b[^>]*>.*?</script>", "", html, flags=re.S | re.I)
+    markup_only = re.sub(r"<style\b[^>]*>.*?</style>", "", markup_only, flags=re.S | re.I)
+    markup_only = re.sub(r"<!--.*?-->", "", markup_only, flags=re.S)
     unclosed_tags = []
     for tag in ["div", "section", "main", "nav", "article", "header", "footer"]:
-        opens = len(re.findall(rf"<{tag}\b", html, re.IGNORECASE))
-        closes = len(re.findall(rf"</{tag}>", html, re.IGNORECASE))
+        opens = len(re.findall(rf"<{tag}\b", markup_only, re.IGNORECASE))
+        closes = len(re.findall(rf"</{tag}>", markup_only, re.IGNORECASE))
         if opens != closes:
             unclosed_tags.append({"tag": tag, "opened": opens, "closed": closes})
 

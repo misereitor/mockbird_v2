@@ -46,7 +46,7 @@ import { MediaLibraryPanel } from '../components/MediaLibraryPanel';
 import { useProjectSocket } from '../lib/realtime';
 import { SharePanel } from '../components/SharePanel';
 import { imageHtml, uploadProjectAsset } from '../lib/assets';
-import { resolveScreenIndex } from '../lib/mockNav';
+import { resolveScreenIndex, screenKey } from '../lib/mockNav';
 import { useUndoHistory } from '../lib/useUndoHistory';
 import {
   buildDesignBundle,
@@ -71,6 +71,7 @@ interface ProjectData {
   id: string;
   name: string;
   slug: string;
+  entry_screen_id?: string;
   screens?: ScreenData[];
 }
 
@@ -201,6 +202,8 @@ export const EditorPage: React.FC<EditorPageProps> = ({
   const [exportingBundle, setExportingBundle] = useState<string | null>(null);
   const [showDevTools, setShowDevTools] = useState(false);
   const [devToolsDockPosition, setDevToolsDockPosition] = useState<'right' | 'bottom'>('right');
+  const [devToolsInitialTab, setDevToolsInitialTab] = useState<'elements' | 'console' | 'network' | 'sources'>('elements');
+  const [devToolsTargetNodeId, setDevToolsTargetNodeId] = useState<string | null>(null);
   const canvasEditorRef = useRef<CanvasEditorHandle>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const dirtyRef = useRef(false);
@@ -212,6 +215,10 @@ export const EditorPage: React.FC<EditorPageProps> = ({
     slug: 'main',
     html_content: '<div class="p-8 text-center"><h1 class="text-2xl font-bold">Mockbird SaaS</h1></div>'
   };
+
+  const activeScreenRoute = activeScreen
+    ? (activeScreen.slug ? `/${activeScreen.slug}` : `/${screenKey(activeScreen.name) || 'tela'}`)
+    : '/tela';
 
   // Desfazer/refazer do HTML da tela ativa: cobre edições no canvas, na IA e
   // no editor de código, porque todas passam pelo mesmo estado da tela.
@@ -254,7 +261,19 @@ export const EditorPage: React.FC<EditorPageProps> = ({
       .then(r => (r.ok ? r.json() : []))
       .then((list: any[]) => {
         if (Array.isArray(list) && list.length > 0) {
-          setScreens(list.map(sc => ({ ...sc, is_main: sc.is_entry ?? sc.is_main })));
+          const mapped = list.map(sc => ({ ...sc, is_main: sc.is_entry ?? sc.is_main }));
+          setScreens(mapped);
+          if (project.entry_screen_id) {
+            const entryIdx = mapped.findIndex(s => s.id === project.entry_screen_id);
+            if (entryIdx >= 0) {
+              setCurrentScreenIndex(entryIdx);
+            }
+          } else {
+            const entryIdx = mapped.findIndex(s => s.is_entry || s.is_main);
+            if (entryIdx >= 0) {
+              setCurrentScreenIndex(entryIdx);
+            }
+          }
         }
       })
       .catch(console.error);
@@ -280,19 +299,34 @@ export const EditorPage: React.FC<EditorPageProps> = ({
   }, [project.id]);
 
   // Atalhos de desfazer/refazer quando o foco está no editor (dentro do canvas
-  // o próprio runtime encaminha o Ctrl+Z).
+  // o próprio runtime encaminha o Ctrl+Z e F12).
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const mod = e.ctrlKey || e.metaKey;
+      if (e.key === 'F12' || (mod && e.shiftKey && (e.key === 'I' || e.key === 'i' || e.key === 'J' || e.key === 'j'))) {
+        e.preventDefault();
+        if (e.key === 'J' || e.key === 'j') {
+          setDevToolsInitialTab('console');
+          setShowDevTools(true);
+        } else {
+          setShowDevTools((v) => !v);
+        }
+        return;
+      }
+      if (mod && e.shiftKey && (e.key === 'C' || e.key === 'c')) {
+        e.preventDefault();
+        setDevToolsInitialTab('elements');
+        setShowDevTools(true);
+        document
+          .querySelector<HTMLIFrameElement>('iframe[data-mockbird-canvas="frame"]')
+          ?.contentWindow?.postMessage({ type: 'MOCKBIRD_DEVTOOLS_INSPECT_MODE', active: true }, '*');
+        return;
+      }
       const active = document.activeElement as HTMLElement | null;
       if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.isContentEditable)) {
         return;
       }
-      if (e.key === 'F12') {
-        e.preventDefault();
-        setShowDevTools((v) => !v);
-        return;
-      }
-      if (!e.ctrlKey && !e.metaKey) return;
+      if (!mod) return;
       if (e.key === 'z' || e.key === 'Z') {
         e.preventDefault();
         if (e.shiftKey) history.redo();
@@ -774,37 +808,68 @@ export const EditorPage: React.FC<EditorPageProps> = ({
         {/* Canvas Central e DevTools acoplado na Lateral ou na Base */}
         <div className={`flex-1 flex ${devToolsDockPosition === 'right' ? 'flex-row' : 'flex-col'} min-w-0 min-h-0 h-full relative overflow-hidden`}>
           <div className="flex-1 flex flex-col min-w-0 min-h-0 relative overflow-hidden">
-            <CanvasEditor
-              ref={canvasEditorRef}
-              initialHtml={activeScreen.html_content}
-              tokens={tokens}
-              theme={tokenTheme}
-              onHtmlChange={handleHtmlChange}
-              width={vp.width}
-              height={vp.height}
-              onElementSelected={(el) => {
-                setSelectedElement(el);
-                if (el && !activeTab) {
-                  setActiveTab('visual');
-                }
-              }}
-              onRequestOpenTab={(tab) => setActiveTab(tab)}
-              onNavigate={handleMockNavigate}
-              onUndo={history.undo}
-              onRedo={history.redo}
-              onNewCommentOnElement={(selector, snippet) => {
-                setActiveTab('comments');
-                if (selector) {
-                  setAiPromptInstruction(`Ajuste no elemento ${selector}${snippet ? ` ("${snippet}")` : ''}: `);
-                }
-              }}
-            />
+            {screens.length === 0 ? (
+              <div className="flex-1 flex flex-col items-center justify-center bg-[#09090b] text-slate-400 gap-3">
+                <div className="w-8 h-8 border-2 border-mockbird-cyan border-t-transparent rounded-full animate-spin" />
+                <span className="text-xs text-slate-300 font-medium">Carregando telas do projeto…</span>
+              </div>
+            ) : (
+              <CanvasEditor
+                ref={canvasEditorRef}
+                initialHtml={activeScreen.html_content}
+                cssContent={activeScreen.css_content}
+                jsContent={activeScreen.js_content}
+                tokens={tokens}
+                theme={tokenTheme}
+                onHtmlChange={handleHtmlChange}
+                width={vp.width}
+                height={vp.height}
+                onElementSelected={(el) => {
+                  setSelectedElement(el);
+                  if (el && !activeTab) {
+                    setActiveTab('visual');
+                  }
+                }}
+                onRequestOpenTab={(tab) => setActiveTab(tab)}
+                onNavigate={handleMockNavigate}
+                onUndo={history.undo}
+                onRedo={history.redo}
+                pageTitle={activeScreen.name}
+                currentRoute={activeScreenRoute}
+                activeScreenId={activeScreen.id}
+                onToggleDevTools={(tab) => {
+                  if (tab) {
+                    setDevToolsInitialTab(tab);
+                    setShowDevTools(true);
+                  } else {
+                    setShowDevTools((v) => !v);
+                  }
+                }}
+                onInspectInDevTools={(devtoolsNodeId, tab) => {
+                  setDevToolsInitialTab(tab || 'elements');
+                  if (devtoolsNodeId) setDevToolsTargetNodeId(devtoolsNodeId);
+                  setShowDevTools(true);
+                }}
+                onNewCommentOnElement={(selector, snippet) => {
+                  setActiveTab('comments');
+                  if (selector) {
+                    setAiPromptInstruction(`Ajuste no elemento ${selector}${snippet ? ` ("${snippet}")` : ''}: `);
+                  }
+                }}
+              />
+            )}
           </div>
           {showDevTools && (
             <DevToolsDock
               dockPosition={devToolsDockPosition}
               onDockChange={(pos) => setDevToolsDockPosition(pos)}
               onClose={() => setShowDevTools(false)}
+              initialTab={devToolsInitialTab}
+              targetNodeId={devToolsTargetNodeId}
+              screenKey={activeScreen.id}
+              onToggleDeviceToolbar={() => {
+                setViewport((prev) => (prev === 'desktop' ? 'mobile' : prev === 'mobile' ? 'tablet' : 'desktop'));
+              }}
             />
           )}
         </div>
