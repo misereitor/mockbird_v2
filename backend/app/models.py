@@ -211,6 +211,11 @@ class Project(Base):
         cascade="all, delete-orphan",
         order_by="Canvas.sort_order",
     )
+    components = relationship(
+        "ProjectComponent",
+        back_populates="project",
+        cascade="all, delete-orphan",
+    )
 
 
 class ProjectMember(Base):
@@ -653,3 +658,30 @@ class AIGenerationLog(Base):
 
     user = relationship("User")
     screen = relationship("Screen")
+
+
+class ProjectComponent(Base):
+    __tablename__ = "project_components"
+
+    id = Column(String(36), primary_key=True, default=generate_uuid)
+    project_id = Column(
+        String(36),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    component_id = Column(String(120), nullable=False)
+    name = Column(String(255), nullable=False)
+    source_html = Column(Text, default="", nullable=False)
+    category = Column(String(80), nullable=True)
+    is_preset = Column(Boolean, default=False, nullable=False)
+    created_at = Column(DateTime, default=utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint("project_id", "component_id", name="uq_project_component"),
+    )
+
+    project = relationship("Project", back_populates="components")
