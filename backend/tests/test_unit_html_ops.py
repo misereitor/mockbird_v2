@@ -219,3 +219,53 @@ def test_summaries_are_single_line_and_bounded():
         summary = item["summary"]
         assert "\n" not in summary
         assert len(summary) <= 120
+
+
+def test_insert_inside_comment_tag_or_attr_raises_invalid_anchor():
+    doc = (
+        '<head><style>.a{color:red;}</style></head>'
+        '<!-- component:sidebar size=md tone=ghost --><div>body</div><!-- /component:sidebar -->'
+        '<button class="btn primary" id="cta">Go</button>'
+    )
+    # Prefixo de comentário -> ponto de inserção cai dentro do comentário
+    for op in (
+        {"op": "insert_after", "anchor": "<!-- component:sidebar", "html": "<span>x</span>"},
+        {"op": "insert_before", "anchor": "size=md", "html": "<span>x</span>"},
+        {"op": "insert_after", "anchor": "<button class=\"btn", "html": "<span>x</span>"},
+        {"op": "insert_before", "anchor": "id=\"cta\"", "html": "<span>x</span>"},
+    ):
+        try:
+            apply_ops(doc, [op])
+        except OpError as err:
+            assert err.code == "invalid_anchor", (op, err)
+            assert err.html == doc
+        else:  # pragma: no cover
+            raise AssertionError(f"esperava invalid_anchor para {op}")
+
+    # Fronteira exata (token completo do comentário ou da tag) é válida
+    ok = apply_ops(
+        doc,
+        [
+            {"op": "insert_after", "anchor": "<!-- /component:sidebar -->", "html": "<p>ok</p>"},
+            {"op": "insert_before", "anchor": '<button class="btn primary" id="cta">', "html": "<i>i</i>"},
+        ],
+    )
+    assert "<!-- /component:sidebar --><p>ok</p>" in ok.html
+    assert '<i>i</i><button class="btn primary" id="cta">' in ok.html
+
+
+def test_append_css_adds_to_last_style_or_creates_style():
+    with_styles = "<head><style>.a{color:red}</style><style>.b{color:blue}</style></head><body></body>"
+    res = apply_ops(with_styles, [{"op": "append_css", "css": "@media (max-width:900px){.b{display:none}}"}])
+    assert "<style>.a{color:red}</style><style>.b{color:blue}\n@media (max-width:900px){.b{display:none}}\n</style>" in res.html
+
+    res_nth = apply_ops(with_styles, [{"op": "append_css", "css": ".c{margin:0}", "nth": 1}])
+    assert "<style>.a{color:red}\n.c{margin:0}\n</style><style>" in res_nth.html
+
+    no_style_head = "<head><title>X</title></head><body><p>hi</p></body>"
+    res_head = apply_ops(no_style_head, [{"op": "append_css", "css": "p{color:#111}"}])
+    assert "<style>\np{color:#111}\n</style>\n</head>" in res_head.html
+
+    no_head = "<div><p>hi</p></div>"
+    res_tail = apply_ops(no_head, [{"op": "append_css", "css": "p{color:#222}"}])
+    assert res_tail.html.endswith("<style>\np{color:#222}\n</style>")

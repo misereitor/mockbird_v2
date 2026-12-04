@@ -75,6 +75,7 @@ OP_NAMES = (
     "set_attr",
     "set_text",
     "replace_css_rule",
+    "append_css",
 )
 
 SUMMARY_MAX = 120
@@ -611,6 +612,67 @@ def _validate_attr_name(name: str, op_index: int, op_name: str) -> str:
     return name
 
 
+_HEAD_CLOSE_RE = re.compile(r"</head\s*>", re.IGNORECASE)
+_RAW_TEXT_CLOSE_RE = {
+    "script": re.compile(r"</script\s*>", re.IGNORECASE),
+    "style": re.compile(r"</style\s*>", re.IGNORECASE),
+}
+
+
+def _insertion_inside_syntax(html: str, pos: int) -> Optional[str]:
+    """Retorna 'comentário' ou 'tag' se ``pos`` cair estritamente dentro da sintaxe HTML."""
+    size = len(html)
+    if pos <= 0 or pos >= size:
+        return None
+    index = 0
+    while index < size:
+        if index >= pos:
+            return None
+        lt = html.find("<", index)
+        if lt < 0 or lt >= pos:
+            return None
+        if html.startswith("<!--", lt):
+            close = html.find("-->", lt + 4)
+            end = size if close < 0 else close + 3
+            if lt < pos < end:
+                return "comentário"
+            index = end
+            continue
+        # Ignora declaração <!DOCTYPE ...> / <![CDATA[...]]> com busca simples de '>'
+        if lt + 1 < size and html[lt + 1] in "!?" :
+            gt = html.find(">", lt + 2)
+            end = size if gt < 0 else gt + 1
+            if lt < pos < end:
+                return "tag"
+            index = end
+            continue
+        # Tag normal <tag ...> ou </tag> respeitando aspas em atributos
+        cursor = lt + 1
+        quote = ""
+        while cursor < size:
+            ch = html[cursor]
+            if quote:
+                if ch == quote:
+                    quote = ""
+            else:
+                if ch in "\"'":
+                    quote = ch
+                elif ch == ">":
+                    break
+            cursor += 1
+        end = size if cursor >= size else cursor + 1
+        if lt < pos < end:
+            return "tag"
+        tag_match = re.match(r"<\s*(script|style)\b", html[lt:end], re.IGNORECASE)
+        if tag_match and not html[lt:end].rstrip().endswith("/>"):
+            raw_name = tag_match.group(1).lower()
+            close_match = _RAW_TEXT_CLOSE_RE[raw_name].search(html, end)
+            index = close_match.start() if close_match else size
+            continue
+        index = end
+    return None
+
+
 def _apply_one(
     current: str, omap: _OffsetMap, name: str, op: Dict[str, object], op_index: int
 ) -> Tuple[str, str, Tuple[int, int]]:
@@ -644,6 +706,14 @@ def _apply_one(
         index = _resolve_literal(current, anchor, nth, "anchor", op_index, name)
         span = omap.orig_span(index, index + len(anchor))
         at = index if name == "insert_before" else index + len(anchor)
+        inside = _insertion_inside_syntax(current, at)
+        if inside is not None:
+            raise OpError(
+                "invalid_anchor",
+                f"ponto de inserção cai dentro de {inside} HTML; ancore no token completo",
+                op_index=op_index,
+                op=name,
+            )
         omap.splice(at, at, len(insert))
         current = current[:at] + insert + current[at:]
         return current, _summary(f"{name} {anchor!r}"), span
@@ -743,6 +813,52 @@ def _apply_one(
         omap.splice(start, end, len(replacement))
         current = current[:start] + replacement + current[end:]
         return current, _summary(f"replace_css_rule {selector} {property_name}: {value}"), span
+
+    if name == "append_css":
+        css = _require_str(op, "css", op_index, name)
+        nth = _nth_value(op, "nth", op_index, name)
+        scan = _scan(current)
+        if scan.style_spans:
+            if nth is not None and nth > len(scan.style_spans):
+                raise OpError(
+                    "no_match",
+                    f"nth={nth} fora do intervalo ({len(scan.style_spans)} blocos <style>)",
+                    op_index=op_index,
+                    op=name,
+                    occurrences=len(scan.style_spans),
+                )
+            style_start, style_end = scan.style_spans[(nth - 1) if nth is not None else -1]
+            body_css = css.strip("\n")
+            prefix = "" if style_end == style_start or current[style_end - 1] == "\n" else "\n"
+            addition = f"{prefix}{body_css}\n"
+            span_start = style_start if style_end > style_start else max(0, style_end - 1)
+            span = omap.orig_span(span_start, style_end) if style_end > span_start else (-1, -1)
+            omap.splice(style_end, style_end, len(addition))
+            current = current[:style_end] + addition + current[style_end:]
+            return current, _summary(f"append_css ({len(body_css)} chars)"), span
+        if nth is not None:
+            raise OpError(
+                "no_match",
+                f"nth={nth} fora do intervalo (0 blocos <style>)",
+                op_index=op_index,
+                op=name,
+                occurrences=0,
+            )
+        block = f"<style>\n{css.strip()}\n</style>\n"
+        head_close = _HEAD_CLOSE_RE.search(current)
+        if head_close:
+            at = head_close.start()
+            span = omap.orig_span(head_close.start(), head_close.end())
+            omap.splice(at, at, len(block))
+            current = current[:at] + block + current[at:]
+        else:
+            at = len(current)
+            prefix = "" if not current or current.endswith("\n") else "\n"
+            addition = f"{prefix}<style>\n{css.strip()}\n</style>"
+            span = omap.orig_span(max(0, at - 1), at) if at > 0 else (-1, -1)
+            omap.splice(at, at, len(addition))
+            current = current + addition
+        return current, _summary(f"append_css (new <style>, {len(css.strip())} chars)"), span
 
     raise OpError("unknown_op", f"operação desconhecida: {name!r}", op_index=op_index, op=name)
 

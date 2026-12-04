@@ -135,3 +135,15 @@ def test_audit_screen_rules_passes_balanced_markup():
     structural = [issue for issue in audit["issues"] if issue["rule"] == "structural_integrity"]
     assert structural == []
     assert audit["checks"]["structural_integrity"]["status"] == "pass"
+
+
+def test_snippet_centers_around_col_on_long_line():
+    """R6: linha longa com tag inválida próxima ao fim centraliza em col (~60 chars antes/depois)."""
+    long_line = ("a" * 240) + "<broken></mismatch>" + ("b" * 240)
+    result = check_structure(long_line)
+    assert result["balanced"] is False
+    mismatch = result["issues"][0]["details"]["mismatched_close"]
+    assert mismatch is not None
+    assert "</mismatch>" in mismatch["snippet"]
+    assert mismatch["snippet"].startswith("…")
+    assert mismatch["snippet"].endswith("…")

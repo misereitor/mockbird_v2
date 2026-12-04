@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 RULE_NAME = "structural_integrity"
 SNIPPET_MAX_LEN = 160
+SNIPPET_HALF_WINDOW = 60
 
 # Elementos void nunca entram na pilha (não têm fechamento).
 VOID_TAGS = frozenset(
@@ -62,19 +63,17 @@ class _StructuralParser(HTMLParser):
         return -1
 
     def _snippet(self, line: int, col: int) -> str:
-        """Linha de origem centrada na tag, com no máximo ``SNIPPET_MAX_LEN`` caracteres."""
+        """Linha de origem centrada na coluna da tag, com janela de ~60 chars antes/depois."""
         if line < 1 or line > len(self._lines):
             return ""
         text = self._lines[line - 1]
         if len(text) <= SNIPPET_MAX_LEN:
             return text.strip()
-        half = SNIPPET_MAX_LEN // 2
-        start = max(0, min(col - half, len(text) - SNIPPET_MAX_LEN))
-        end = start + SNIPPET_MAX_LEN
+        start = max(0, col - SNIPPET_HALF_WINDOW)
+        end = min(len(text), col + SNIPPET_HALF_WINDOW)
         left = "…" if start > 0 else ""
         right = "…" if end < len(text) else ""
-        budget = SNIPPET_MAX_LEN - len(left) - len(right)
-        return (left + text[start : start + budget].strip() + right).strip()
+        return f"{left}{text[start:end].strip()}{right}"
 
     def _position(self, line: int, col: int) -> Dict[str, Any]:
         return {"line": line, "col": col, "snippet": self._snippet(line, col)}

@@ -214,7 +214,13 @@ async def test_no_match_returns_empty_payload():
     assert response.status_code == 200, response.text
     body = response.json()
     _assert_no_document(body)
-    assert body == {"matches": [], "total": 0, "truncated": False}, body
+    assert body == {
+        "matches": [],
+        "total": 0,
+        "total_distinct": 0,
+        "distinct_lines": 0,
+        "truncated": False,
+    }, body
 
 
 @pytest.mark.asyncio
@@ -254,3 +260,34 @@ async def test_invalid_regex_returns_422_invalid_regex():
     detail = response.json()["detail"]
     assert detail["code"] == "invalid_regex", detail
     assert detail["message"], detail
+
+
+@pytest.mark.asyncio
+async def test_grep_screen_deduplicates_duplicate_include_and_reports_distinct_counts():
+    """R4: `include` repetido não duplica resultados e expõe `total_distinct` e `distinct_lines`."""
+    repeated_html = (
+        '<div class="a">@media (max-width: 900px) { .x { color: red; } }</div>\n'
+        '<div class="b">@media (max-width: 900px) { .y { color: blue; } }</div>\n'
+    )
+    async with httpx.AsyncClient(base_url=BASE_URL, timeout=30.0) as client:
+        headers, screen_id = await _fixture(client)
+        patch = await client.patch(
+            f"/api/screens/{screen_id}",
+            json={"html_content": repeated_html},
+        )
+        assert patch.status_code == 200, patch.text
+
+        response = await _grep(
+            client,
+            headers,
+            screen_id=screen_id,
+            pattern="@media (max-width: 900px)",
+            include=["html", "html", "html"],
+        )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    _assert_no_document(body)
+    assert body["total"] == 2, body
+    assert body["total_distinct"] == 2, body
+    assert body["distinct_lines"] == 2, body

@@ -205,3 +205,53 @@ def test_malformed_arrow_iife_never_raises():
     assert isinstance(lint_js_scope("<p>x</p>", "(() =>"), list)
     assert isinstance(lint_js_scope("<p>x</p>", "(async () => {"), list)
     assert isinstance(lint_js_scope("<p>x</p>", "(() => { var $$ = 1; }"), list)
+
+
+def test_function_params_locals_object_keys_and_optional_chaining_do_not_false_positive():
+    """R2: parâmetros, declarações locais, chaves de objeto e `?.` não devem virar achados globais."""
+    html = """
+    <script>
+      (function () {
+        var name = "iife";
+        var el = null;
+        var item = null;
+        var err = null;
+        var title = "t";
+      })();
+    </script>
+    <script>
+      function runAction(name, event, el) {
+        const { title: localTitle } = { title: name };
+        const [first, ...rest] = [el, event];
+        let payload = { name: localTitle, el: first, extra: rest };
+        try {
+          return payload?.name || event?.target?.el;
+        } catch (err) {
+          return String(err);
+        }
+      }
+      const list = [{ name: "a" }];
+      const mapped = list.map((item) => item.name);
+      const single = list.map(item => item?.name);
+      runAction("ok", {}, null);
+    </script>
+    """
+    assert lint_js_scope(html) == []
+
+
+def test_real_iife_reference_inside_function_still_reports():
+    """Mesmo com R2, uma referência real dentro de função a um símbolo exclusivo da IIFE ainda é reportada."""
+    html = """
+    <script>
+      (function () {
+        var $$ = function () {};
+        function toast() {}
+      })();
+      function runAction(name, el) {
+        toast(name);
+        return $$(el);
+      }
+    </script>
+    """
+    findings = lint_js_scope(html)
+    assert sorted(f["details"]["identifier"] for f in findings) == ["$$", "toast"], findings

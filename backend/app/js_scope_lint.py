@@ -37,7 +37,7 @@ Construções que o scanner NÃO modela (limitações conhecidas):
 
 from bisect import bisect_right
 from html.parser import HTMLParser
-from typing import Any, Dict, List, NamedTuple, Tuple
+from typing import Any, Dict, List, NamedTuple, Set, Tuple
 
 RULE_NAME = "js_scope"
 SNIPPET_MAX_LEN = 160
@@ -47,6 +47,41 @@ SKIPPED_SCRIPT_TYPES = frozenset({"application/json", "application/ld+json"})
 
 # Região de escopo como (índice do token de abertura, índice do token de fechamento).
 _Ranges = List[Tuple[int, int]]
+
+
+class _FunctionScope(NamedTuple):
+    param_start: int
+    param_end: int
+    body_start: int
+    body_end: int
+    param_names: Set[str]
+    local_names: Set[str]
+
+
+_CONTROL_KEYWORDS = frozenset(
+    {
+        "if",
+        "else",
+        "for",
+        "while",
+        "do",
+        "switch",
+        "case",
+        "catch",
+        "with",
+        "return",
+        "throw",
+        "typeof",
+        "delete",
+        "void",
+        "await",
+        "yield",
+        "new",
+        "in",
+        "of",
+        "instanceof",
+    }
+)
 
 
 class _Token(NamedTuple):
@@ -459,27 +494,334 @@ def _collect_declarations(tokens: List[_Token]) -> List[Tuple[str, int]]:
     return decls
 
 
+def _extract_binding_names(tokens: List[_Token], start: int, end: int) -> Set[str]:
+    """Extrai identificadores ligados em parâmetros ou LHS de declaração (suporta `{a, b: c}`, `[x, y]`, `= default`, `...rest`)."""
+    names: Set[str] = set()
+    index = start
+    bracket_depth = 0
+    paren_depth = 0
+    brace_depth = 0
+    skip_default_expr = False
+    while index <= end and index < len(tokens):
+        tok = tokens[index]
+        if skip_default_expr:
+            if _is_punct(tok, "("):
+                paren_depth += 1
+            elif _is_punct(tok, ")"):
+                if paren_depth == 0:
+                    break
+                paren_depth -= 1
+            elif _is_punct(tok, "["):
+                bracket_depth += 1
+            elif _is_punct(tok, "]"):
+                if bracket_depth > 0:
+                    bracket_depth -= 1
+            elif _is_punct(tok, "{"):
+                brace_depth += 1
+            elif _is_punct(tok, "}"):
+                if brace_depth > 0:
+                    brace_depth -= 1
+            elif _is_punct(tok, ",") and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0:
+                skip_default_expr = False
+            index += 1
+            continue
+
+        if _is_punct(tok, "="):
+            # Ignora expressão de valor default após '=' até a próxima ',' no mesmo nível de desestruturação.
+            skip_default_expr = True
+            paren_depth = 0
+            bracket_depth = 0
+            brace_depth = 0
+            index += 1
+            continue
+        if _is_punct(tok, "{") or _is_punct(tok, "["):
+            index += 1
+            continue
+        if _is_punct(tok, "}") or _is_punct(tok, "]"):
+            index += 1
+            continue
+        if tok.kind == "ident":
+            # Em `{ chave: alias }`, o nome ligado é `alias` (após `:`), não `chave`.
+            if index + 1 <= end and _is_punct(tokens[index + 1], ":"):
+                index += 2
+                continue
+            names.add(tok.text)
+        index += 1
+    return names
+
+
+def _match_expr_end(tokens: List[_Token], start: int) -> int:
+    """Encontra o fim aproximado de um corpo expressão de arrow function."""
+    paren = 0
+    bracket = 0
+    brace = 0
+    index = start
+    while index < len(tokens):
+        tok = tokens[index]
+        if _is_punct(tok, "("):
+            paren += 1
+        elif _is_punct(tok, ")"):
+            if paren == 0:
+                return index - 1
+            paren -= 1
+        elif _is_punct(tok, "["):
+            bracket += 1
+        elif _is_punct(tok, "]"):
+            if bracket == 0:
+                return index - 1
+            bracket -= 1
+        elif _is_punct(tok, "{"):
+            brace += 1
+        elif _is_punct(tok, "}"):
+            if brace == 0:
+                return index - 1
+            brace -= 1
+        elif _is_punct(tok, ";") and paren == 0 and bracket == 0 and brace == 0:
+            return index - 1
+        elif _is_punct(tok, ",") and paren == 0 and bracket == 0 and brace == 0:
+            return index - 1
+        index += 1
+    return len(tokens) - 1
+
+
+def _collect_local_bindings(tokens: List[_Token], body_start: int, body_end: int) -> Set[str]:
+    """Coleta nomes declarados via `var`/`let`/`const`/`function`/`class` dentro de um corpo."""
+    names: Set[str] = set()
+    index = body_start + 1
+    while index < body_end:
+        tok = tokens[index]
+        if _is_ident(tok, "var") or _is_ident(tok, "let") or _is_ident(tok, "const"):
+            cursor = index + 1
+            paren = 0
+            bracket = 0
+            brace = 0
+            # Varre a lista de declaradores até ';', 'in', 'of' ou '}' de fim de bloco.
+            while cursor < body_end:
+                cur = tokens[cursor]
+                if _is_punct(cur, "("):
+                    paren += 1
+                elif _is_punct(cur, ")"):
+                    if paren == 0:
+                        break
+                    paren -= 1
+                elif _is_punct(cur, "["):
+                    bracket += 1
+                elif _is_punct(cur, "]"):
+                    bracket = max(0, bracket - 1)
+                elif _is_punct(cur, "{"):
+                    brace += 1
+                elif _is_punct(cur, "}"):
+                    if brace == 0:
+                        break
+                    brace -= 1
+                elif paren == 0 and bracket == 0 and brace == 0:
+                    if _is_punct(cur, ";"):
+                        break
+                    if _is_ident(cur, "in") or _is_ident(cur, "of"):
+                        break
+                cursor += 1
+            # Extrai nomes do(s) LHS separados por ',' no nível 0 (pulando '= init')
+            lhs_start = index + 1
+            scan = lhs_start
+            p2 = b2 = c2 = 0
+            in_init = False
+            while scan < cursor:
+                cur = tokens[scan]
+                if in_init:
+                    if _is_punct(cur, "("):
+                        p2 += 1
+                    elif _is_punct(cur, ")"):
+                        p2 = max(0, p2 - 1)
+                    elif _is_punct(cur, "["):
+                        b2 += 1
+                    elif _is_punct(cur, "]"):
+                        b2 = max(0, b2 - 1)
+                    elif _is_punct(cur, "{"):
+                        c2 += 1
+                    elif _is_punct(cur, "}"):
+                        c2 = max(0, c2 - 1)
+                    elif _is_punct(cur, ",") and p2 == 0 and b2 == 0 and c2 == 0:
+                        in_init = False
+                        lhs_start = scan + 1
+                    scan += 1
+                    continue
+                if _is_punct(cur, "("):
+                    p2 += 1
+                elif _is_punct(cur, ")"):
+                    p2 = max(0, p2 - 1)
+                elif _is_punct(cur, "["):
+                    b2 += 1
+                elif _is_punct(cur, "]"):
+                    b2 = max(0, b2 - 1)
+                elif _is_punct(cur, "{"):
+                    c2 += 1
+                elif _is_punct(cur, "}"):
+                    c2 = max(0, c2 - 1)
+                elif _is_punct(cur, "=") and p2 == 0 and b2 == 0 and c2 == 0:
+                    names.update(_extract_binding_names(tokens, lhs_start, scan - 1))
+                    in_init = True
+                elif _is_punct(cur, ",") and p2 == 0 and b2 == 0 and c2 == 0:
+                    names.update(_extract_binding_names(tokens, lhs_start, scan - 1))
+                    lhs_start = scan + 1
+                scan += 1
+            if not in_init and lhs_start < cursor:
+                names.update(_extract_binding_names(tokens, lhs_start, cursor - 1))
+            index = cursor + 1
+            continue
+        if _is_ident(tok, "function") or _is_ident(tok, "class"):
+            cursor = index + 1
+            if _is_ident(tok, "function") and cursor < body_end and _is_punct(tokens[cursor], "*"):
+                cursor += 1
+            if cursor < body_end and tokens[cursor].kind == "ident":
+                names.add(tokens[cursor].text)
+        index += 1
+    return names
+
+
+def _find_function_scopes(tokens: List[_Token]) -> List[_FunctionScope]:
+    """Encontra escopos de função, arrow (bloco ou expressão), método e `catch`."""
+    scopes: List[_FunctionScope] = []
+    size = len(tokens)
+    index = 0
+    while index < size:
+        tok = tokens[index]
+        # 1. function [name](params) { body }
+        if _is_ident(tok, "function"):
+            cursor = index + 1
+            if cursor < size and _is_punct(tokens[cursor], "*"):
+                cursor += 1
+            if cursor < size and tokens[cursor].kind == "ident":
+                cursor += 1
+            if cursor < size and _is_punct(tokens[cursor], "("):
+                p_end = _match_params_end(tokens, cursor)
+                if p_end >= 0 and p_end + 1 < size and _is_punct(tokens[p_end + 1], "{"):
+                    b_open = p_end + 1
+                    b_close = _match_body_close(tokens, b_open)
+                    if b_close >= 0:
+                        params = _extract_binding_names(tokens, cursor + 1, p_end - 1)
+                        locals_set = _collect_local_bindings(tokens, b_open, b_close)
+                        scopes.append(_FunctionScope(cursor, p_end, b_open, b_close, params, locals_set))
+        # 2. catch (err) { body }
+        elif _is_ident(tok, "catch") and index + 1 < size and _is_punct(tokens[index + 1], "("):
+            p_start = index + 1
+            p_end = _match_params_end(tokens, p_start)
+            if p_end >= 0 and p_end + 1 < size and _is_punct(tokens[p_end + 1], "{"):
+                b_open = p_end + 1
+                b_close = _match_body_close(tokens, b_open)
+                if b_close >= 0:
+                    params = _extract_binding_names(tokens, p_start + 1, p_end - 1)
+                    locals_set = _collect_local_bindings(tokens, b_open, b_close)
+                    scopes.append(_FunctionScope(p_start, p_end, b_open, b_close, params, locals_set))
+        # 3. Arrow: (params) => { body } | (params) => expr | ident => { body } | ident => expr
+        elif index + 1 < size and _is_punct(tok, "=") and _is_punct(tokens[index + 1], ">"):
+            p_start = -1
+            p_end = -1
+            params: Set[str] = set()
+            if index > 0 and _is_punct(tokens[index - 1], ")"):
+                # Encontra '(' correspondente andando para trás
+                depth = 0
+                scan = index - 1
+                while scan >= 0:
+                    if _is_punct(tokens[scan], ")"):
+                        depth += 1
+                    elif _is_punct(tokens[scan], "("):
+                        depth -= 1
+                        if depth == 0:
+                            p_start = scan
+                            p_end = index - 1
+                            params = _extract_binding_names(tokens, p_start + 1, p_end - 1)
+                            break
+                    scan -= 1
+            elif index > 0 and tokens[index - 1].kind == "ident":
+                p_start = index - 1
+                p_end = index - 1
+                params = {tokens[index - 1].text}
+            if p_start >= 0 and index + 2 < size:
+                if _is_punct(tokens[index + 2], "{"):
+                    b_open = index + 2
+                    b_close = _match_body_close(tokens, b_open)
+                    if b_close >= 0:
+                        locals_set = _collect_local_bindings(tokens, b_open, b_close)
+                        scopes.append(_FunctionScope(p_start, p_end, b_open, b_close, params, locals_set))
+                else:
+                    b_open = index + 2
+                    b_close = _match_expr_end(tokens, b_open)
+                    if b_close >= b_open:
+                        scopes.append(_FunctionScope(p_start, p_end, b_open, b_close, params, set()))
+        # 4. Método de objeto/classe: ident(params) { body }
+        elif (
+            tok.kind == "ident"
+            and tok.text not in _CONTROL_KEYWORDS
+            and index + 1 < size
+            and _is_punct(tokens[index + 1], "(")
+            and (
+                index == 0
+                or _is_punct(tokens[index - 1], "{")
+                or _is_punct(tokens[index - 1], ",")
+                or _is_punct(tokens[index - 1], ";")
+                or _is_punct(tokens[index - 1], "}")
+                or _is_ident(tokens[index - 1], "async")
+                or _is_ident(tokens[index - 1], "static")
+                or _is_ident(tokens[index - 1], "get")
+                or _is_ident(tokens[index - 1], "set")
+            )
+        ):
+            p_start = index + 1
+            p_end = _match_params_end(tokens, p_start)
+            if p_end >= 0 and p_end + 1 < size and _is_punct(tokens[p_end + 1], "{"):
+                b_open = p_end + 1
+                b_close = _match_body_close(tokens, b_open)
+                if b_close >= 0:
+                    params = _extract_binding_names(tokens, p_start + 1, p_end - 1)
+                    locals_set = _collect_local_bindings(tokens, b_open, b_close)
+                    scopes.append(_FunctionScope(p_start, p_end, b_open, b_close, params, locals_set))
+        index += 1
+    return scopes
+
+
 def _inside_iife(index: int, ranges: List[Tuple[int, int]]) -> bool:
     return any(start <= index <= end for start, end in ranges)
 
 
+def _inside_param_list(index: int, scopes: List[_FunctionScope]) -> bool:
+    return any(s.param_start <= index <= s.param_end for s in scopes)
+
+
+def _is_bound_in_enclosing_function(ident: str, index: int, scopes: List[_FunctionScope]) -> bool:
+    return any(
+        s.body_start <= index <= s.body_end and (ident in s.param_names or ident in s.local_names)
+        for s in scopes
+    )
+
+
 def _collect_references(
-    tokens: List[_Token], ranges: List[Tuple[int, int]], decl_names: set
+    tokens: List[_Token],
+    ranges: List[Tuple[int, int]],
+    decl_names: set,
+    scopes: List[_FunctionScope],
 ) -> List[Tuple[str, int]]:
     """Referências candidatas no nível global: ``(identificador, índice)``.
 
-    Regra simples (documentada): token identificador que não é nome de
-    declaração, está fora de qualquer IIFE e não é imediatamente precedido por
-    ``.`` (acesso a membro). Chamadas são referências — exceto nomes declarados
-    no global, que escapam pela regra do truque de escopo global.
+    Ignora declarações, tokens dentro de IIFEs, parâmetros de função/catch,
+    acessos a membro (`.` / `?.`) e chaves literais de objeto (`{ chave: v }`).
     """
     refs: List[Tuple[str, int]] = []
+    size = len(tokens)
     for index, token in enumerate(tokens):
         if token.kind != "ident" or index in decl_names:
             continue
         if _inside_iife(index, ranges):
             continue
+        if _inside_param_list(index, scopes):
+            continue
         if index > 0 and _is_punct(tokens[index - 1], "."):
+            continue
+        if (
+            index > 0
+            and (_is_punct(tokens[index - 1], "{") or _is_punct(tokens[index - 1], ","))
+            and index + 1 < size
+            and _is_punct(tokens[index + 1], ":")
+        ):
             continue
         refs.append((token.text, index))
     return refs
@@ -519,11 +861,14 @@ def lint_js_scope(html_content: str, js_content: str = "") -> List[Dict[str, Any
     top_defs: Dict[str, Dict[str, Any]] = {}
     iife_defs: Dict[str, Dict[str, Any]] = {}
     func_defs: Dict[str, Dict[str, Any]] = {}
-    refs_per_body: List[Tuple[int, _ScriptBody, List[_Token], _Ranges, List[Tuple[str, int]]]] = []
+    refs_per_body: List[
+        Tuple[int, _ScriptBody, List[_Token], _Ranges, List[_FunctionScope], List[Tuple[str, int]]]
+    ] = []
     for script_index, body in enumerate(bodies):
         tokens = _tokenize(body.text)
         ranges = _find_iife_ranges(tokens)
         func_ranges = _find_function_body_ranges(tokens)
+        func_scopes = _find_function_scopes(tokens)
         decls = _collect_declarations(tokens)
         decl_names = {name_index for _, name_index in decls}
         for ident, name_index in decls:
@@ -534,8 +879,8 @@ def lint_js_scope(html_content: str, js_content: str = "") -> List[Dict[str, Any
                 func_defs.setdefault(ident, position)
             else:
                 top_defs.setdefault(ident, position)
-        refs = _collect_references(tokens, ranges, decl_names)
-        refs_per_body.append((script_index, body, tokens, func_ranges, refs))
+        refs = _collect_references(tokens, ranges, decl_names, func_scopes)
+        refs_per_body.append((script_index, body, tokens, func_ranges, func_scopes, refs))
 
     iife_only = {ident: pos for ident, pos in iife_defs.items() if ident not in top_defs}
     func_only = {ident: pos for ident, pos in func_defs.items() if ident not in top_defs}
@@ -548,8 +893,10 @@ def lint_js_scope(html_content: str, js_content: str = "") -> List[Dict[str, Any
     top_scoped = {**func_only, **iife_only}
 
     findings: List[Dict[str, Any]] = []
-    for script_index, body, tokens, func_ranges, refs in refs_per_body:
+    for script_index, body, tokens, func_ranges, func_scopes, refs in refs_per_body:
         for ident, token_index in refs:
+            if _is_bound_in_enclosing_function(ident, token_index, func_scopes):
+                continue
             if _inside_iife(token_index, func_ranges):
                 definition = iife_scoped.get(ident)
             else:

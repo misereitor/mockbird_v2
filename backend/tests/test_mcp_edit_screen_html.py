@@ -271,7 +271,7 @@ async def test_mcp_edit_screen_html_suite():
             }
         ]
         dup_html_before, dup_rev, dup_revs = await _snapshot(client, dup_id)
-        duplicated = await _edit(client, headers, dup_id, duplicated_ops)
+        duplicated = await _edit(client, headers, dup_id, duplicated_ops, ensure_mb_ids=False)
         assert duplicated.status_code == 422, duplicated.text
         dup_body = duplicated.json()["detail"]
         assert dup_body["code"] == "duplicate_id", dup_body
@@ -280,6 +280,16 @@ async def test_mcp_edit_screen_html_suite():
         assert dup_html_after == dup_html_before
         assert dup_rev_after == dup_rev
         assert dup_revs_after == dup_revs
+
+        # Mesmo com ensure_mb_ids=true (default), colisão de `id` HTML continua recusada (422)
+        dup_html_id = await _edit(
+            client,
+            headers,
+            dup_id,
+            [{"op": "replace", "find": "MARK", "replace": '<div id="dup-id">A</div><div id="dup-id">B</div>'}],
+        )
+        assert dup_html_id.status_code == 422, dup_html_id.text
+        assert dup_html_id.json()["detail"]["code"] == "duplicate_id"
 
         # ensure_mb_ids roda ANTES do gate: o duplicado é renomeado e passa
         repaired = _ok(
@@ -298,7 +308,93 @@ async def test_mcp_edit_screen_html_suite():
                 headers,
                 dup_id,
                 [{"op": "replace", "find": "beta-1", "replace": "beta"}],
+                ensure_mb_ids=False,
                 validate=False,
             )
         )
         assert relaxed["status"] == "success", relaxed
+
+        # ============ R1 + R5 + R7 + R8: partial com atributos, create_screen.screen_id, patch selector, append_css ============
+        created_res = await _call_tool(
+            client,
+            headers,
+            "create_screen",
+            {
+                "project_id": project_id,
+                "name": "Audit R1-R8",
+                "html_content": (
+                    "<head><style>.box{color:#111}</style></head>"
+                    "<body>"
+                    "<!-- component:sidebar size=md tone=ghost state=default -->"
+                    "<nav>Sidebar Canonica</nav>"
+                    "<!-- /component:sidebar -->"
+                    '<main><p class="lead">Texto</p></main>'
+                    "</body>"
+                ),
+            },
+        )
+        created_payload = _payload(created_res)
+        assert created_payload["screen_id"] == created_payload["screen"]["id"], created_payload
+        r1_id = created_payload["screen_id"]
+
+        # R1: insert_before/insert_after no marcador com atributos ou corpo do partial deve falhar (422 invalid_anchor ou 409)
+        r1_prefix = await _edit(
+            client,
+            headers,
+            r1_id,
+            [{"op": "insert_after", "anchor": "<!-- component:sidebar", "html": "<span>x</span>"}],
+        )
+        assert r1_prefix.status_code in (409, 422), r1_prefix.text
+
+        r1_before_close = await _edit(
+            client,
+            headers,
+            r1_id,
+            [{"op": "insert_before", "anchor": "<!-- /component:sidebar -->", "html": "<span>x</span>"}],
+        )
+        assert r1_before_close.status_code == 409, r1_before_close.text
+
+        # R1 + R3: fora do marcador (insert_after token completo de fechamento) é permitido e injeta data-mb-id por default
+        r1_outside = _ok(
+            await _edit(
+                client,
+                headers,
+                r1_id,
+                [{"op": "insert_after", "anchor": "<!-- /component:sidebar -->", "html": '<div id="after-sb">OK</div>'}],
+            )
+        )
+        assert r1_outside["status"] == "success", r1_outside
+        r1_html_after_r3, _, _ = await _snapshot(client, r1_id)
+        assert 'data-mb-id="' in r1_html_after_r3, r1_html_after_r3
+
+        # R8: append_css no edit_screen_html
+        r8_res = _ok(
+            await _edit(
+                client,
+                headers,
+                r1_id,
+                [{"op": "append_css", "css": "@media (max-width:900px){.lead{font-size:14px}}"}],
+            )
+        )
+        assert r8_res["status"] == "success", r8_res
+        r1_html_after_css, _, _ = await _snapshot(client, r1_id)
+        assert "@media (max-width:900px){.lead{font-size:14px}}" in r1_html_after_css
+
+        # R7: patch_screen_element aceita selector CSS e respeita partial
+        r7_blocked = await client.post(
+            "/mcp/tools/patch_screen_element",
+            headers=headers,
+            json={"screen_id": r1_id, "selector": "nav", "new_html_snippet": "<nav>Alterado</nav>"},
+        )
+        assert r7_blocked.status_code == 409, r7_blocked.text
+
+        r7_ok = _ok(
+            await client.post(
+                "/mcp/tools/patch_screen_element",
+                headers=headers,
+                json={"screen_id": r1_id, "selector": "p.lead", "new_html_snippet": '<p class="lead">Atualizado</p>'},
+            )
+        )
+        assert r7_ok["status"] == "success", r7_ok
+        r1_html_final, _, _ = await _snapshot(client, r1_id)
+        assert '<p class="lead">Atualizado</p>' in r1_html_final

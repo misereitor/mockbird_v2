@@ -239,10 +239,14 @@ class MCPPatchRequest(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     screen_id: str
-    element_mb_id: str
+    element_mb_id: Optional[str] = None
+    selector: Optional[str] = None
+    nth: Optional[int] = None
     new_html_snippet: str
     change_summary: Optional[str] = "Alteração via MCP Agent"
     validate_html: Optional[bool] = Field(default=False, alias="validate")
+    protect_component_html: Optional[bool] = True
+    allow_component_edit: Optional[bool] = False
 
 
 class MCPUpdateScreenHTMLRequest(BaseModel):
@@ -266,7 +270,7 @@ class MCPEditScreenHTMLRequest(BaseModel):
     change_summary: Optional[str] = "Edição por ops via MCP Agent"
     protect_component_html: Optional[bool] = True
     allow_component_edit: Optional[bool] = False
-    ensure_mb_ids: Optional[bool] = False
+    ensure_mb_ids: Optional[bool] = True
     validate_html: Optional[bool] = Field(default=True, alias="validate")
 
 
@@ -494,8 +498,7 @@ class ScreenHTMLValidator(HTMLParser):
         tag_lower = tag.lower()
         attrs_dict = dict(attrs)
 
-        mb_id = attrs_dict.get("data-mb-id") or attrs_dict.get("id")
-        if mb_id:
+        for mb_id in dict.fromkeys(v for v in (attrs_dict.get("data-mb-id"), attrs_dict.get("id")) if v):
             if mb_id in self.mb_ids:
                 self.warnings.append(f"Identificador duplicado encontrado: '{mb_id}'")
                 if mb_id not in self.duplicate_ids:
@@ -555,7 +558,7 @@ class ScreenHTMLValidator(HTMLParser):
 
 _DUPLICATE_ID_WARNING_RE = re.compile(r"Identificador duplicado encontrado: '([^']+)'")
 PARTIAL_MARKER_RE = re.compile(
-    r"<!--\s*(?:PARTIAL|COMPONENT):([a-zA-Z0-9_\-]+)\s*-->(.*?)<!--\s*/(?:PARTIAL|COMPONENT):\1\s*-->",
+    r"<!--\s*(?:PARTIAL|COMPONENT):([a-zA-Z0-9_\-]+)(?:\s+(?:(?!-->).)*)?\s*-->(.*?)<!--\s*/(?:PARTIAL|COMPONENT):\1\s*-->",
     re.IGNORECASE | re.DOTALL,
 )
 
@@ -1064,14 +1067,22 @@ MCP_TOOLS_SPEC = [
     },
     {
         "name": "patch_screen_element",
-        "description": "Aplica uma modificação cirúrgica e atômica em um elemento específico da tela via data-mb-id.",
+        "description": (
+            "Substitui um único elemento da tela via element_mb_id (data-mb-id/id) ou selector CSS. "
+            "Nota: para múltiplas alterações, inserções (insert_before/insert_after), deleções ou edição de CSS, "
+            "prefira edit_screen_html."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "screen_id": {"type": "string", "description": "ID da tela."},
-                "element_mb_id": {"type": "string", "description": "data-mb-id ou id do elemento alvo."},
+                "element_mb_id": {"type": "string", "description": "data-mb-id ou id do elemento alvo (opcional se selector for informado)."},
+                "selector": {"type": "string", "description": "Seletor CSS do elemento alvo (tag, #id, .classe, [attr], [attr=valor])."},
+                "nth": {"type": "integer", "description": "Índice 1-based quando selector casa múltiplos elementos."},
                 "new_html_snippet": {"type": "string", "description": "Novo snippet HTML substituto."},
                 "change_summary": {"type": "string", "description": "Descrição resumida da alteração para o histórico."},
+                "protect_component_html": {"type": "boolean", "description": "Recusa patch dentro de um partial (default true)."},
+                "allow_component_edit": {"type": "boolean", "description": "Permite editar dentro de partials (default false)."},
                 "validate": {
                     "type": "boolean",
                     "description": (
@@ -1081,7 +1092,7 @@ MCP_TOOLS_SPEC = [
                     ),
                 },
             },
-            "required": ["screen_id", "element_mb_id", "new_html_snippet"],
+            "required": ["screen_id", "new_html_snippet"],
         },
     },
     {
@@ -1096,12 +1107,14 @@ MCP_TOOLS_SPEC = [
             "insert_before/insert_after {op, anchor, html, anchor_nth?}; "
             "set_attr {op, selector, name, value, nth?}; "
             "set_text {op, selector, text, nth?}; "
-            "replace_css_rule {op, selector, property, value, nth?}. "
+            "replace_css_rule {op, selector, property, value, nth?}; "
+            "append_css {op, css, nth?}. "
             "Contratos: `replace` é literal (nunca interpreta $&, $$ ou $1); "
             "`find_nth`/`anchor_nth` são 1-based; "
             "um `find` com mais de uma ocorrência sem `find_nth` falha a chamada inteira "
-            "(HTTP 422 com occurrences), nunca escolhe a primeira. "
-            "Edições dentro de <!-- PARTIAL:x --> são recusadas por padrão (HTTP 409): use set_component_source "
+            "(HTTP 422 com occurrences), nunca escolhe a primeira; "
+            "insert_before/insert_after rejeitam âncoras que caiam dentro de comentário, tag ou atributo HTML (invalid_anchor). "
+            "Edições dentro de <!-- PARTIAL:x --> ou <!-- component:x --> são recusadas por padrão (HTTP 409): use set_component_source "
             "ou allow_component_edit=true. A resposta traz status, revision, applied_ops e diff de caracteres — nunca o HTML."
         ),
         "inputSchema": {
@@ -1124,7 +1137,7 @@ MCP_TOOLS_SPEC = [
                 },
                 "ensure_mb_ids": {
                     "type": "boolean",
-                    "description": "Injeta/renomeia data-mb-id para ficarem únicos antes de validar (default false).",
+                    "description": "Injeta/renomeia data-mb-id para ficarem únicos antes de validar (default true).",
                 },
                 "validate": {
                     "type": "boolean",
@@ -2090,7 +2103,7 @@ async def mcp_grep_screen(
 
     validate_mcp_project_access(auth, canvas.project_id)
 
-    fields = payload.include or ["html", "css", "js"]
+    fields = list(dict.fromkeys(payload.include or ["html", "css", "js"]))
     sources = {
         "html": screen.html_content or "",
         "css": screen.css_content or "",
@@ -2113,6 +2126,7 @@ async def mcp_grep_screen(
         max_matches = 0
 
     matches: List[Dict[str, Any]] = []
+    seen: set = set()
     truncated = False
 
     for field_name in fields:
@@ -2120,15 +2134,19 @@ async def mcp_grep_screen(
             continue
         text = sources[field_name]
         for found in matcher.finditer(text):
-            if len(matches) >= max_matches:
-                truncated = True
-                break
             start, end = found.span()
             match_text = found.group(0)
             if not match_text:
                 # Regex de largura zero não avança; evita loop infinito e série vazia.
                 continue
             line, col = _grep_line_col(text, start)
+            key = (field_name, line, col)
+            if key in seen:
+                continue
+            if len(matches) >= max_matches:
+                truncated = True
+                break
+            seen.add(key)
             ctx_start = max(start - context_chars, 0)
             ctx_end = min(end + context_chars, len(text))
             matches.append(
@@ -2143,9 +2161,12 @@ async def mcp_grep_screen(
         if truncated:
             break
 
+    distinct_lines = len({(item["field"], item["line"]) for item in matches})
     return {
         "matches": matches,
         "total": len(matches),
+        "total_distinct": len(seen),
+        "distinct_lines": distinct_lines,
         "truncated": truncated,
     }
 
@@ -2236,6 +2257,7 @@ async def mcp_create_screen(
 
     return {
         "status": "success",
+        "screen_id": screen.id,
         "screen": {
             "id": screen.id,
             "name": screen.name,
@@ -2394,67 +2416,101 @@ async def mcp_patch_screen_element(
         raise HTTPException(status_code=404, detail="Canvas não encontrado")
     validate_mcp_project_access(auth, canvas.project_id)
 
-    clean_id = payload.element_mb_id.lstrip("#").strip()
-    if not clean_id:
-        raise HTTPException(
-            status_code=400,
-            detail="Identificador do elemento (data-mb-id) é obrigatório",
-        )
-
-    html = screen.html_content
-    open_match = re.search(
-        rf'<([a-zA-Z0-9\-]+)[^>]*\b(?:data-mb-id|id)=["\']{re.escape(clean_id)}["\'][^>]*>',
-        html,
-        re.IGNORECASE,
-    )
-    if not open_match:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Elemento com data-mb-id '{clean_id}' não encontrado no HTML da tela.",
-        )
-
-    start_idx = open_match.start()
-    tag_name = open_match.group(1).lower()
-    full_open = open_match.group(0).rstrip()
-
-    void_tags = {
-        "area",
-        "base",
-        "br",
-        "col",
-        "embed",
-        "hr",
-        "img",
-        "input",
-        "link",
-        "meta",
-        "param",
-        "source",
-        "track",
-        "wbr",
-    }
-    if tag_name in void_tags or full_open.endswith("/>"):
-        end_idx = open_match.end()
+    html = screen.html_content or ""
+    if payload.selector and payload.selector.strip():
+        try:
+            elem = _select(html, payload.selector, 0, "patch_screen_element", payload.nth)[0]
+        except OpError as exc:
+            if exc.code == "no_match":
+                raise HTTPException(status_code=404, detail=exc.message) from exc
+            raise HTTPException(status_code=422, detail=exc.as_dict()) from exc
+        start_idx = int(elem["start"])
+        end_idx = int(elem["end"])
     else:
-        pos = open_match.end()
-        depth = 1
-        tag_re = re.compile(
-            rf"(?:<({tag_name})\b[^>]*>)|(?:</({tag_name})\s*>)", re.IGNORECASE
-        )
-        while depth > 0:
-            m = tag_re.search(html, pos)
-            if not m:
-                break
-            if m.group(1):
-                if not m.group(0).rstrip().endswith("/>"):
-                    depth += 1
-            else:
-                depth -= 1
-            pos = m.end()
+        clean_id = (payload.element_mb_id or "").lstrip("#").strip()
+        if not clean_id:
+            raise HTTPException(
+                status_code=400,
+                detail="Informe 'element_mb_id' ou 'selector' para identificar o elemento alvo",
+            )
 
-        end_idx = pos if depth == 0 else open_match.end()
+        open_match = re.search(
+            rf'<([a-zA-Z0-9\-]+)[^>]*\b(?:data-mb-id|id)=["\']{re.escape(clean_id)}["\'][^>]*>',
+            html,
+            re.IGNORECASE,
+        )
+        if not open_match:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Elemento com data-mb-id '{clean_id}' não encontrado no HTML da tela.",
+            )
+
+        start_idx = open_match.start()
+        tag_name = open_match.group(1).lower()
+        full_open = open_match.group(0).rstrip()
+
+        void_tags = {
+            "area",
+            "base",
+            "br",
+            "col",
+            "embed",
+            "hr",
+            "img",
+            "input",
+            "link",
+            "meta",
+            "param",
+            "source",
+            "track",
+            "wbr",
+        }
+        if tag_name in void_tags or full_open.endswith("/>"):
+            end_idx = open_match.end()
+        else:
+            pos = open_match.end()
+            depth = 1
+            tag_re = re.compile(
+                rf"(?:<({tag_name})\b[^>]*>)|(?:</({tag_name})\s*>)", re.IGNORECASE
+            )
+            while depth > 0:
+                m = tag_re.search(html, pos)
+                if not m:
+                    break
+                if m.group(1):
+                    if not m.group(0).rstrip().endswith("/>"):
+                        depth += 1
+                else:
+                    depth -= 1
+                pos = m.end()
+
+            end_idx = pos if depth == 0 else open_match.end()
 
     new_html = html[:start_idx] + payload.new_html_snippet.strip() + html[end_idx:]
+
+    if payload.protect_component_html and not payload.allow_component_edit:
+        touched = [
+            p["name"]
+            for p in _partial_marker_spans(html)
+            if start_idx < p["end"] and end_idx > p["start"]
+        ]
+        stored_bodies = _partial_bodies(html)
+        new_bodies = _partial_bodies(new_html)
+        for name, body in stored_bodies.items():
+            if (name not in new_bodies or new_bodies[name] != body) and name not in touched:
+                touched.append(name)
+        if touched:
+            names = ", ".join(f"'{name}'" for name in touched)
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "detail": (
+                        f"Edição recusada: o patch toca a região do partial {names}. "
+                        "Use set_component_source ou allow_component_edit=true."
+                    ),
+                    "partials": touched,
+                },
+            )
 
     if payload.validate_html:
         _gate_html_write(new_html)
@@ -2625,7 +2681,8 @@ async def mcp_edit_screen_html(
     html_before = screen.html_content or ""
     ops = payload.ops or []
 
-    # 1. Guard de partials: os offsets vêm exclusivamente dos `spans` do dry run.
+    # 1. Guard de partials: os offsets vêm dos `spans` do dry run +
+    #    verificação dos corpos de cada partial (impede corrupção/remoção de marcador).
     if payload.protect_component_html and not payload.allow_component_edit:
         try:
             dry = apply_ops(html_before, ops, dry_run=True)
@@ -2634,6 +2691,7 @@ async def mcp_edit_screen_html(
                 status_code=422,
                 detail={
                     "code": exc.code,
+                    "message": exc.message,
                     "op_index": exc.op_index,
                     "occurrences": exc.occurrences,
                     "op": exc.op,
@@ -2642,12 +2700,28 @@ async def mcp_edit_screen_html(
         partials = _partial_marker_spans(html_before)
         touched = []
         for span in dry.spans:
+            op_idx = span.get("op_index", -1)
+            op_name = str(ops[op_idx].get("op") or "").strip().lower() if 0 <= op_idx < len(ops) and isinstance(ops[op_idx], dict) else ""
             start = span.get("start", -1)
+            end = span.get("end", start)
             if start == -1:
                 continue
             for partial in partials:
-                if partial["start"] <= start < partial["end"] and partial["name"] not in touched:
+                if op_name == "insert_before":
+                    overlaps = partial["start"] < start < partial["end"]
+                elif op_name == "insert_after":
+                    overlaps = partial["start"] < end < partial["end"]
+                elif end <= start:
+                    overlaps = partial["start"] <= start < partial["end"]
+                else:
+                    overlaps = start < partial["end"] and end > partial["start"]
+                if overlaps and partial["name"] not in touched:
                     touched.append(partial["name"])
+        stored_bodies = _partial_bodies(html_before)
+        dry_bodies = _partial_bodies(dry.html)
+        for name, body in stored_bodies.items():
+            if (name not in dry_bodies or dry_bodies[name] != body) and name not in touched:
+                touched.append(name)
         if touched:
             names = ", ".join(f"'{name}'" for name in touched)
             raise HTTPException(
@@ -2669,6 +2743,7 @@ async def mcp_edit_screen_html(
             status_code=422,
             detail={
                 "code": exc.code,
+                "message": exc.message,
                 "op_index": exc.op_index,
                 "occurrences": exc.occurrences,
                 "op": exc.op,
