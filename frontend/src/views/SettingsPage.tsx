@@ -1915,7 +1915,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ currentUser }) => {
                       <span className="text-[10px] px-1.5 py-0.2 rounded bg-emerald-950 text-emerald-400 border border-emerald-800/40">write</span>
                     </div>
                     <div className="text-slate-400 text-[11px]">
-                      Aplica patches cirúrgicos e atômicos em elementos específicos via data-mb-id.
+                      (Legado — prefira <code className="text-mockbird-cyan">edit_screen_html</code>) Substitui elemento específico via <code className="text-mockbird-cyan">data-mb-id</code> ou <code className="text-mockbird-cyan">selector</code>.
                     </div>
                   </div>
 

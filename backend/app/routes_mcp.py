@@ -1068,9 +1068,9 @@ MCP_TOOLS_SPEC = [
     {
         "name": "patch_screen_element",
         "description": (
-            "Substitui um único elemento da tela via element_mb_id (data-mb-id/id) ou selector CSS. "
-            "Nota: para múltiplas alterações, inserções (insert_before/insert_after), deleções ou edição de CSS, "
-            "prefira edit_screen_html."
+            "[DEPRECATED — prefira edit_screen_html] Substitui um único elemento da tela via element_mb_id "
+            "(data-mb-id/id) ou selector CSS. Mantida apenas por compatibilidade; para novas edições, "
+            "múltiplas alterações, inserções (insert_before/insert_after), deleções ou CSS, use edit_screen_html."
         ),
         "inputSchema": {
             "type": "object",
@@ -1501,7 +1501,12 @@ MCP_TOOLS_SPEC = [
     },
     {
         "name": "diagnose_screen",
-        "description": "Inspeciona scripts, ordem de carga, elementos interativos e erros de console do navegador para a tela. Por padrão, dispara os handlers visíveis para revelar erros que só ocorrem no clique (handler_errors) e expõe o lint de escopo JS (js_scope).",
+        "description": (
+            "Inspeciona scripts, ordem de carga, elementos interativos e erros de console do navegador para a tela. "
+            "Por padrão (trigger_handlers: true), dispara os handlers visíveis para capturar erros reais de execução "
+            "(como ReferenceError no clique em handler_errors/page_errors); js_scope complementa apontando "
+            "referências globais a símbolos definidos apenas dentro de IIFEs/funções (ex.: $, $$, toast)."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
