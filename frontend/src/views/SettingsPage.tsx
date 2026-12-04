@@ -1736,11 +1736,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ currentUser }) => {
                     Catálogo de Ferramentas MCP Nativas
                   </h3>
                   <p className="text-[11px] text-slate-400 mt-0.5">
-                    36 ferramentas prontas para agentes autônomos (Claude Desktop, Cursor, Antigravity, Windsurf).
+                    44 ferramentas prontas para agentes autônomos (Claude Desktop, Cursor, Antigravity, Windsurf).
                   </p>
                 </div>
                 <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-mockbird-cyan/10 text-mockbird-cyan border border-mockbird-cyan/20 font-bold">
-                  36 tools disponíveis
+                  44 tools disponíveis
                 </span>
               </div>
 
@@ -1798,6 +1798,16 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ currentUser }) => {
                     </div>
                     <div className="text-slate-400 text-[11px]">
                       Lê ou atualiza design_dials (variance, motion, density), entry_screen_id e metadados do projeto.
+                    </div>
+                  </div>
+
+                  <div className="bg-mockbird-surface border border-mockbird-border p-3 rounded-lg hover:border-mockbird-border/80 transition-colors">
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="font-mono font-bold text-mockbird-cyan">import_project_zip</span>
+                      <span className="text-[10px] px-1.5 py-0.2 rounded bg-emerald-950 text-emerald-400 border border-emerald-800/40">write</span>
+                    </div>
+                    <div className="text-slate-400 text-[11px]">
+                      Importa ou atualiza telas e tokens de um projeto existente via project_id + zip_base64.
                     </div>
                   </div>
                 </div>
@@ -1869,6 +1879,26 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ currentUser }) => {
                       Exclui uma tela mantendo a integridade referencial do projeto.
                     </div>
                   </div>
+
+                  <div className="bg-mockbird-surface border border-mockbird-border p-3 rounded-lg hover:border-mockbird-border/80 transition-colors">
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="font-mono font-bold text-mockbird-cyan">batch_update_screens</span>
+                      <span className="text-[10px] px-1.5 py-0.2 rounded bg-emerald-950 text-emerald-400 border border-emerald-800/40">write</span>
+                    </div>
+                    <div className="text-slate-400 text-[11px]">
+                      Atualiza ou cria várias telas em uma chamada (screens[] com screen_id/screen_name, html_content).
+                    </div>
+                  </div>
+
+                  <div className="bg-mockbird-surface border border-mockbird-border p-3 rounded-lg hover:border-mockbird-border/80 transition-colors">
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="font-mono font-bold text-mockbird-cyan">restore_screen_revision</span>
+                      <span className="text-[10px] px-1.5 py-0.2 rounded bg-emerald-950 text-emerald-400 border border-emerald-800/40">write</span>
+                    </div>
+                    <div className="text-slate-400 text-[11px]">
+                      Restaura HTML, CSS e JS de uma tela para uma revisão anterior (screen_id + revision).
+                    </div>
+                  </div>
                 </div>
               </div>
 
@@ -1896,6 +1926,29 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ currentUser }) => {
                     </div>
                     <div className="text-slate-400 text-[11px]">
                       Atualiza o HTML completo da tela gerando novo snapshot no histórico de revisões.
+                      Aceita validate (default false) para barrar id duplicado e HTML estruturalmente inválido.
+                      Reescrever o corpo de um partial exige allow_component_edit (default false); protect_component_html (default true) recusa com 409.
+                    </div>
+                  </div>
+
+                  <div className="bg-mockbird-surface border border-mockbird-border p-3 rounded-lg hover:border-mockbird-border/80 transition-colors">
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="font-mono font-bold text-mockbird-cyan">edit_screen_html</span>
+                      <span className="text-[10px] px-1.5 py-0.2 rounded bg-emerald-950 text-emerald-400 border border-emerald-800/40">write</span>
+                    </div>
+                    <div className="text-slate-400 text-[11px]">
+                      Aplica ops cirúrgicas transacionais (replace, set_attr, set_text, replace_css_rule) em screen_id + ops[].
+                      Editar dentro de PARTIAL:* exige allow_component_edit (default false).
+                    </div>
+                  </div>
+
+                  <div className="bg-mockbird-surface border border-mockbird-border p-3 rounded-lg hover:border-mockbird-border/80 transition-colors">
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="font-mono font-bold text-mockbird-cyan">set_code_snippet</span>
+                      <span className="text-[10px] px-1.5 py-0.2 rounded bg-emerald-950 text-emerald-400 border border-emerald-800/40">write</span>
+                    </div>
+                    <div className="text-slate-400 text-[11px]">
+                      Cola código como texto escapado (nunca markup) no elemento alvo via screen_id + selector + code.
                     </div>
                   </div>
 
@@ -1936,6 +1989,46 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ currentUser }) => {
                     </div>
                     <div className="text-slate-400 text-[11px]">
                       Lista o histórico completo de revisões de uma tela com autor, resumo e tamanhos.
+                    </div>
+                  </div>
+
+                  <div className="bg-mockbird-surface border border-mockbird-border p-3 rounded-lg hover:border-mockbird-border/80 transition-colors">
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="font-mono font-bold text-mockbird-cyan">list_components</span>
+                      <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-800 text-slate-400">read</span>
+                    </div>
+                    <div className="text-slate-400 text-[11px]">
+                      Alias de get_component_library: componentes, parciais e presets com filtro por category e query.
+                    </div>
+                  </div>
+
+                  <div className="bg-mockbird-surface border border-mockbird-border p-3 rounded-lg hover:border-mockbird-border/80 transition-colors">
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="font-mono font-bold text-mockbird-cyan">get_component_source</span>
+                      <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-800 text-slate-400">read</span>
+                    </div>
+                    <div className="text-slate-400 text-[11px]">
+                      Lê o HTML canônico de um component_id e lista used_by_screens antes de propagar.
+                    </div>
+                  </div>
+
+                  <div className="bg-mockbird-surface border border-mockbird-border p-3 rounded-lg hover:border-mockbird-border/80 transition-colors">
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="font-mono font-bold text-mockbird-cyan">set_component_source</span>
+                      <span className="text-[10px] px-1.5 py-0.2 rounded bg-emerald-950 text-emerald-400 border border-emerald-800/40">write</span>
+                    </div>
+                    <div className="text-slate-400 text-[11px]">
+                      Grava o source_html de um partial e propaga para todas as telas; impacto amplo, sem dry-run.
+                    </div>
+                  </div>
+
+                  <div className="bg-mockbird-surface border border-mockbird-border p-3 rounded-lg hover:border-mockbird-border/80 transition-colors">
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="font-mono font-bold text-mockbird-cyan">export_tokens</span>
+                      <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-800 text-slate-400">export</span>
+                    </div>
+                    <div className="text-slate-400 text-[11px]">
+                      Alias de get_design_tokens: exporta tokens em json, css ou dtcg com filtro por theme.
                     </div>
                   </div>
                 </div>
@@ -2044,6 +2137,96 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ currentUser }) => {
                     </div>
                     <div className="text-slate-400 text-[11px]">
                       Facilitador de produção: exporta componentes React JSX sanitizados e tokens prontos.
+                    </div>
+                  </div>
+
+                  <div className="bg-mockbird-surface border border-mockbird-border p-3 rounded-lg hover:border-mockbird-border/80 transition-colors">
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="font-mono font-bold text-mockbird-cyan">validate_screen</span>
+                      <span className="text-[10px] px-1.5 py-0.2 rounded bg-cyan-950 text-cyan-400 border border-cyan-800/40">linter</span>
+                    </div>
+                    <div className="text-slate-400 text-[11px]">
+                      Regras estruturais de uma tela publicada: dark mode, viewports, interatividade e integridade.
+                    </div>
+                  </div>
+
+                  <div className="bg-mockbird-surface border border-mockbird-border p-3 rounded-lg hover:border-mockbird-border/80 transition-colors">
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="font-mono font-bold text-mockbird-cyan">diagnose_screen</span>
+                      <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-800 text-slate-400">diagnose</span>
+                    </div>
+                    <div className="text-slate-400 text-[11px]">
+                      Inspeciona scripts, ordem de carga, elementos interativos e erros de console da tela.
+                    </div>
+                  </div>
+
+                  <div className="bg-mockbird-surface border border-mockbird-border p-3 rounded-lg hover:border-mockbird-border/80 transition-colors">
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="font-mono font-bold text-mockbird-cyan">grep_screen</span>
+                      <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-800 text-slate-400">read</span>
+                    </div>
+                    <div className="text-slate-400 text-[11px]">
+                      Busca pattern em html/css/js e devolve match, linha, coluna e contexto; nunca o documento inteiro.
+                    </div>
+                  </div>
+
+                  <div className="bg-mockbird-surface border border-mockbird-border p-3 rounded-lg hover:border-mockbird-border/80 transition-colors">
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="font-mono font-bold text-mockbird-cyan">render_screen_screenshot</span>
+                      <span className="text-[10px] px-1.5 py-0.2 rounded bg-cyan-950 text-cyan-400 border border-cyan-800/40">render</span>
+                    </div>
+                    <div className="text-slate-400 text-[11px]">
+                      Screenshot da tela em Chromium headless (screen_id + viewport, theme, full_page).
+                    </div>
+                  </div>
+
+                  <div className="bg-mockbird-surface border border-mockbird-border p-3 rounded-lg hover:border-mockbird-border/80 transition-colors">
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="font-mono font-bold text-mockbird-cyan">render_screen_state</span>
+                      <span className="text-[10px] px-1.5 py-0.2 rounded bg-cyan-950 text-cyan-400 border border-cyan-800/40">render</span>
+                    </div>
+                    <div className="text-slate-400 text-[11px]">
+                      Executa uma sequência de ações (click, input, hover, wait) e captura a screenshot do estado final.
+                    </div>
+                  </div>
+
+                  <div className="bg-mockbird-surface border border-mockbird-border p-3 rounded-lg hover:border-mockbird-border/80 transition-colors">
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="font-mono font-bold text-mockbird-cyan">render_screen_element</span>
+                      <span className="text-[10px] px-1.5 py-0.2 rounded bg-cyan-950 text-cyan-400 border border-cyan-800/40">render</span>
+                    </div>
+                    <div className="text-slate-400 text-[11px]">
+                      Screenshot recortado de um único elemento via screen_id + selector (padding opcional).
+                    </div>
+                  </div>
+
+                  <div className="bg-mockbird-surface border border-mockbird-border p-3 rounded-lg hover:border-mockbird-border/80 transition-colors">
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="font-mono font-bold text-mockbird-cyan">scroll_to</span>
+                      <span className="text-[10px] px-1.5 py-0.2 rounded bg-cyan-950 text-cyan-400 border border-cyan-800/40">render</span>
+                    </div>
+                    <div className="text-slate-400 text-[11px]">
+                      Rola até um selector ou element_mb_id e devolve screenshot; nunca clica nem altera a tela.
+                    </div>
+                  </div>
+
+                  <div className="bg-mockbird-surface border border-mockbird-border p-3 rounded-lg hover:border-mockbird-border/80 transition-colors">
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="font-mono font-bold text-mockbird-cyan">interact_screen_element</span>
+                      <span className="text-[10px] px-1.5 py-0.2 rounded bg-cyan-950 text-cyan-400 border border-cyan-800/40">browser</span>
+                    </div>
+                    <div className="text-slate-400 text-[11px]">
+                      Executa click, input ou hover reais em element_mb_id e retorna efeitos colaterais e screenshot.
+                    </div>
+                  </div>
+
+                  <div className="bg-mockbird-surface border border-mockbird-border p-3 rounded-lg hover:border-mockbird-border/80 transition-colors">
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="font-mono font-bold text-mockbird-cyan">eval_in_page</span>
+                      <span className="text-[10px] px-1.5 py-0.2 rounded bg-cyan-950 text-cyan-400 border border-cyan-800/40">browser</span>
+                    </div>
+                    <div className="text-slate-400 text-[11px]">
+                      Avalia uma expressão JS (expression) no contexto real da tela, somente leitura; não edita nem versiona.
                     </div>
                   </div>
                 </div>
