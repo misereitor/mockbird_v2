@@ -5,13 +5,17 @@ de alta fidelidade, executem sequências de ações interativas no Mockbird, dia
 erros de scripts/listeners e validem a integridade das telas contra regras de design.
 """
 
+import asyncio
 import base64
+import json
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from playwright.async_api import async_playwright, Page, Route
 
 from app.config import settings
+from app.html_structure import check_structure
+from app.js_scope_lint import lint_js_scope
 
 VIEWPORT_CONFIGS = {
     "desktop": {"width": 1440, "height": 900},
@@ -308,6 +312,305 @@ async def render_screen_screenshot(
     }
 
 
+async def render_screen_element(
+    html_content: str,
+    selector: str,
+    css_content: str = "",
+    js_content: str = "",
+    tokens: Optional[Dict[str, Any]] = None,
+    viewport_name: str = "desktop",
+    theme: str = "light",
+    padding: int = 0,
+    custom_width: Optional[int] = None,
+    custom_height: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Renderiza a tela e captura apenas o elemento apontado por `selector` (PNG recortado).
+
+    Evita baixar o screenshot full-screen (1440×900) para revisar um widget
+    pequeno: o PNG retornado tem o tamanho do elemento, não o da viewport.
+
+    Detalhes importantes:
+    - `padding > 0`: `locator.screenshot` não aceita margem, então o recorte é
+      calculado pela `bounding_box()` expandida em `padding` CSS pixels nos
+      quatro lados (limitada aos limites da viewport) e capturado com
+      `page.screenshot(clip=...)`.
+    - `scale="css"`: o contexto usa `device_scale_factor=2` (padrão do projeto),
+      mas o PNG sai em pixels CSS, de modo que o tamanho do arquivo reflete o
+      tamanho real do elemento.
+    - Seletor ausente, elemento invisível ou falha de captura NÃO levanta
+      exceção: retorna `{"status": "error", "error": "<mensagem>", "error_code":
+      "selector_not_found" | "element_not_visible" | "screenshot_failed"}`,
+      onde `error` é sempre a string ("selector não encontrado", "elemento não
+      visível" ou "falha ao capturar o screenshot").
+
+    Sucesso: `{"status", "selector", "box", "screenshot_bytes", "image_base64",
+    "image_data_uri", "viewport", "theme"}` mais os aliases `png_bytes`
+    (= `screenshot_bytes`) e `element` (= `box`). `box` é o retângulo capturado
+    em CSS pixels (com o `padding` já incluído quando solicitado) e `viewport`
+    a viewport efetivamente usada.
+    """
+    vp = VIEWPORT_CONFIGS.get((viewport_name or "desktop").lower(), VIEWPORT_CONFIGS["desktop"])
+    width = custom_width or vp["width"]
+    height = custom_height or vp["height"]
+
+    full_html = build_full_page_html(
+        html_content=html_content,
+        css_content=css_content,
+        js_content=js_content,
+        tokens=tokens,
+        theme=theme,
+    )
+
+    console_logs: List[Dict[str, Any]] = []
+    page_errors: List[str] = []
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
+        )
+        try:
+            context = await browser.new_context(
+                viewport={"width": width, "height": height},
+                device_scale_factor=2,
+            )
+            page = await context.new_page()
+            await _setup_page_network_and_diagnostics(page, console_logs, page_errors)
+
+            try:
+                await page.set_content(full_html, wait_until="domcontentloaded", timeout=10000)
+            except Exception:
+                pass  # Continua mesmo se algum subrecurso demorar
+
+            await page.wait_for_timeout(250)
+
+            locator = page.locator(selector).first
+            if await locator.count() == 0:
+                return {
+                    "status": "error",
+                    "error": "selector não encontrado",
+                    "error_code": "selector_not_found",
+                }
+
+            if not await locator.is_visible():
+                return {
+                    "status": "error",
+                    "error": "elemento não visível",
+                    "error_code": "element_not_visible",
+                }
+
+            # Garante coordenadas da bounding box relativas à viewport (no-op se já visível)
+            await locator.scroll_into_view_if_needed()
+            box = await locator.bounding_box()
+
+            if padding > 0:
+                # Sem margem no `locator.screenshot`: recorta pela bounding box expandida
+                clip_x = max(0.0, float(box["x"]) - padding)
+                clip_y = max(0.0, float(box["y"]) - padding)
+                clip_right = min(float(width), float(box["x"]) + float(box["width"]) + padding)
+                clip_bottom = min(float(height), float(box["y"]) + float(box["height"]) + padding)
+                clip_width = clip_right - clip_x
+                clip_height = clip_bottom - clip_y
+                png_bytes = await page.screenshot(
+                    type="png",
+                    clip={"x": clip_x, "y": clip_y, "width": clip_width, "height": clip_height},
+                    scale="css",
+                )
+                captured = {
+                    "x": float(clip_x),
+                    "y": float(clip_y),
+                    "width": float(clip_width),
+                    "height": float(clip_height),
+                }
+            else:
+                png_bytes = await locator.screenshot(type="png", scale="css")
+                captured = {
+                    "x": float(box["x"]),
+                    "y": float(box["y"]),
+                    "width": float(box["width"]),
+                    "height": float(box["height"]),
+                }
+        except Exception:
+            return {
+                "status": "error",
+                "error": "falha ao capturar o screenshot",
+                "error_code": "screenshot_failed",
+            }
+        finally:
+            try:
+                await browser.close()
+            except Exception:
+                pass
+
+    b64_image = base64.b64encode(png_bytes).decode("ascii")
+
+    return {
+        "status": "success",
+        "selector": selector,
+        "box": captured,
+        "screenshot_bytes": png_bytes,
+        "image_base64": b64_image,
+        "image_data_uri": f"data:image/png;base64,{b64_image}",
+        "viewport": {"name": viewport_name, "width": width, "height": height},
+        "theme": theme,
+        # Aliases de compatibilidade: png_bytes (= screenshot_bytes), element (= box)
+        "png_bytes": png_bytes,
+        "element": captured,
+    }
+
+
+async def scroll_screen_to(
+    html_content: str,
+    selector: Optional[str] = None,
+    element_mb_id: Optional[str] = None,
+    css_content: str = "",
+    js_content: str = "",
+    tokens: Optional[Dict[str, Any]] = None,
+    viewport_name: str = "desktop",
+    theme: str = "light",
+    behavior: str = "auto",
+    custom_width: Optional[int] = None,
+    custom_height: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Rola a página até o alvo e captura um screenshot da viewport com o elemento em contexto.
+
+    Criado para a fricção F12: antes o agente "rolava" clicando em coisas, o
+    que disparava os handlers da própria página e produzia screenshots
+    mentirosos. Esta função apenas ROLA — nunca clica, foca, dá hover ou
+    dispara eventos no elemento.
+
+    Alvo: `selector` tem precedência; na ausência dele, `element_mb_id` vira o
+    seletor combinado `[data-mb-id='X'], #X` (mesmo idioma de
+    `simulate_element_interaction`, inclusive removendo o `#` inicial do id).
+    Sem nenhum dos dois retorna `no_target` antes de abrir navegador.
+
+    `behavior="smooth"` usa `scrollIntoView({behavior:'smooth'})` via
+    `page.evaluate` (o `scroll_into_view_if_needed` do Playwright não aceita
+    `behavior`) e aguarda 400ms para o screenshot não sair no meio da
+    animação; `"auto"` usa o próprio `scroll_into_view_if_needed`.
+
+    Contrato de sucesso: `{"status", "scrolled", "selector", "box", "viewport",
+    "theme", "screenshot_bytes", "image_base64", "image_data_uri",
+    "diagnostics"}` — o PNG é da viewport em pixels CSS (sem `full_page`, sem
+    `clip`), para mostrar o elemento em contexto. Falhas NÃO levantam exceção:
+    `{"status": "error", "error": "<pt-BR>", "error_code": "no_target" |
+    "selector_not_found" | "element_not_visible" | "screenshot_failed"}`; as
+    falhas após o load também trazem `diagnostics`.
+    """
+    target_selector = selector
+    if not target_selector and element_mb_id:
+        clean_id = element_mb_id.lstrip("#").strip()
+        target_selector = f"[data-mb-id='{clean_id}'], #{clean_id}"
+
+    if not target_selector:
+        return {"status": "error", "error": "informe selector ou element_mb_id", "error_code": "no_target"}
+
+    vp = VIEWPORT_CONFIGS.get((viewport_name or "desktop").lower(), VIEWPORT_CONFIGS["desktop"])
+    width = custom_width or vp["width"]
+    height = custom_height or vp["height"]
+
+    full_html = build_full_page_html(
+        html_content=html_content,
+        css_content=css_content,
+        js_content=js_content,
+        tokens=tokens,
+        theme=theme,
+    )
+
+    console_logs: List[Dict[str, Any]] = []
+    page_errors: List[str] = []
+
+    async with async_playwright() as p:
+        browser = None
+        try:
+            browser = await p.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
+            )
+            context = await browser.new_context(
+                viewport={"width": width, "height": height},
+                device_scale_factor=2,
+            )
+            page = await context.new_page()
+            await _setup_page_network_and_diagnostics(page, console_logs, page_errors)
+
+            try:
+                await page.set_content(full_html, wait_until="domcontentloaded", timeout=10000)
+            except Exception:
+                pass  # Continua mesmo se algum subrecurso demorar
+
+            await page.wait_for_timeout(250)
+
+            locator = page.locator(target_selector).first
+            if await locator.count() == 0:
+                return {
+                    "status": "error",
+                    "error": "selector não encontrado",
+                    "error_code": "selector_not_found",
+                    "diagnostics": {"console_logs": console_logs, "page_errors": page_errors},
+                }
+
+            if not await locator.is_visible():
+                return {
+                    "status": "error",
+                    "error": "elemento não visível",
+                    "error_code": "element_not_visible",
+                    "diagnostics": {"console_logs": console_logs, "page_errors": page_errors},
+                }
+
+            # ROLAGEM PURA: nenhum clique, foco, hover ou disparo de eventos.
+            if behavior == "smooth":
+                element_handle = await locator.element_handle()
+                await page.evaluate(
+                    "el => el.scrollIntoView({behavior: 'smooth', block: 'nearest'})",
+                    element_handle,
+                )
+                # Evita screenshot no meio da animação suave
+                await page.wait_for_timeout(400)
+            else:
+                await locator.scroll_into_view_if_needed()
+
+            await page.wait_for_timeout(200)
+
+            screenshot_bytes = await page.screenshot(type="png", scale="css")
+            box = await locator.bounding_box()
+            if box is None:
+                raise RuntimeError("bounding box indisponível após a rolagem")
+        except Exception:
+            return {
+                "status": "error",
+                "error": "falha ao capturar o screenshot",
+                "error_code": "screenshot_failed",
+                "diagnostics": {"console_logs": console_logs, "page_errors": page_errors},
+            }
+        finally:
+            if browser is not None:
+                try:
+                    await browser.close()
+                except Exception:
+                    pass
+
+    b64_image = base64.b64encode(screenshot_bytes).decode("ascii")
+
+    return {
+        "status": "success",
+        "scrolled": True,
+        "selector": target_selector,
+        "box": {
+            "x": float(box["x"]),
+            "y": float(box["y"]),
+            "width": float(box["width"]),
+            "height": float(box["height"]),
+        },
+        "viewport": viewport_name,
+        "theme": theme,
+        "screenshot_bytes": screenshot_bytes,
+        "image_base64": b64_image,
+        "image_data_uri": f"data:image/png;base64,{b64_image}",
+        "diagnostics": {"console_logs": console_logs, "page_errors": page_errors},
+    }
+
+
 async def simulate_element_interaction(
     html_content: str,
     css_content: str = "",
@@ -320,8 +623,15 @@ async def simulate_element_interaction(
     viewport_name: str = "desktop",
     theme: str = "light",
     capture_screenshot: bool = True,
+    custom_width: Optional[int] = None,
+    custom_height: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Executa interação em um elemento da tela, analisando efeitos no DOM e capturando logs e erros de script."""
+    """Executa interação em um elemento da tela, analisando efeitos no DOM e capturando logs e erros de script.
+
+    Aceita `custom_width`/`custom_height` para sobrescrever a viewport nomeada,
+    exatamente como `render_screen_screenshot`. O `viewport` retornado traz os
+    números efetivamente usados.
+    """
     target_selector = selector
     if element_mb_id:
         clean_id = element_mb_id.lstrip("#").strip()
@@ -331,8 +641,8 @@ async def simulate_element_interaction(
         raise ValueError("Informe 'element_mb_id' ou 'selector' para interagir com o elemento.")
 
     vp = VIEWPORT_CONFIGS.get(viewport_name.lower(), VIEWPORT_CONFIGS["desktop"])
-    width = vp["width"]
-    height = vp["height"]
+    width = custom_width or vp["width"]
+    height = custom_height or vp["height"]
 
     full_html = build_full_page_html(
         html_content=html_content,
@@ -474,8 +784,51 @@ async def simulate_element_interaction(
         "screenshot_bytes": shot_bytes,
         "screenshot_base64": screenshot_b64,
         "viewport": viewport_name,
+        "viewport_size": {"width": width, "height": height},
         "theme": theme,
     }
+
+
+_ASSERTION_EVAL_SCRIPT = """
+(assertions) => assertions.map((a) => {
+  const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+  const property = a.property;
+  const expected = hasOwn(a, 'equals') ? a.equals : (hasOwn(a, 'contains') ? a.contains : null);
+  const base = { selector: a.selector, property, expected, actual: null, passed: false };
+  try {
+    const nodes = document.querySelectorAll(a.selector);
+    if (property === 'count') {
+      base.actual = nodes.length;
+      base.passed = hasOwn(a, 'contains')
+        ? String(base.actual).includes(String(a.contains))
+        : base.actual === expected;
+      return base;
+    }
+    if (!nodes.length) {
+      return base;
+    }
+    const el = nodes[0];
+    let actual;
+    if (property === 'text') actual = (el.innerText || '').trim();
+    else if (property === 'value') actual = el.value;
+    else if (property === 'hidden') actual = el.offsetParent === null;
+    else if (property === 'class') actual = el.className;
+    else if (property === 'style') actual = getComputedStyle(el).getPropertyValue(a.style_property || 'display');
+    else {
+      base.error = `propriedade desconhecida: ${property}`;
+      return base;
+    }
+    base.actual = actual;
+    base.passed = hasOwn(a, 'contains')
+      ? actual !== null && actual !== undefined && String(actual).includes(String(a.contains))
+      : actual === expected;
+    return base;
+  } catch (e) {
+    base.error = String(e);
+    return base;
+  }
+})
+"""
 
 
 async def simulate_sequence_interactions(
@@ -487,11 +840,23 @@ async def simulate_sequence_interactions(
     viewport_name: str = "desktop",
     theme: str = "light",
     full_page: bool = False,
+    custom_width: Optional[int] = None,
+    custom_height: Optional[int] = None,
+    assertions: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Executa uma sequência de passos (clicar, aguardar, digitar) e extrai o screenshot do estado final resultante."""
-    vp = VIEWPORT_CONFIGS.get(viewport_name.lower(), VIEWPORT_CONFIGS["desktop"])
-    width = vp["width"]
-    height = vp["height"]
+    """Executa uma sequência de passos (clicar, aguardar, digitar) e extrai o screenshot do estado final resultante.
+
+    `assertions` verifica o DOM depois que a sequência termina — inclusive quando
+    um passo falha e o loop é interrompido, porque o caso mais valioso costuma ser
+    "o estado continua igual após a ação que falhou". Cada item é
+    `{"selector", "property", "equals"?, "contains"?, "style_property"?}` com
+    `property` em `text`, `value`, `hidden`, `class`, `style` ou `count`. As
+    asserções NÃO alteram `status`: uma asserção falsa é reportada em
+    `assertions`/`assertions_failed`, não transforma a interação em falha.
+    """
+    vp = VIEWPORT_CONFIGS.get((viewport_name or "desktop").lower(), VIEWPORT_CONFIGS["desktop"])
+    width = custom_width or vp["width"]
+    height = custom_height or vp["height"]
 
     full_html = build_full_page_html(
         html_content=html_content,
@@ -562,24 +927,369 @@ async def simulate_sequence_interactions(
 
             action_results.append(step_res)
 
+        # Asserções do estado final: rodam mesmo se um passo falhou e o loop
+        # quebrou, já que "nada mudou após a falha" é uma verificação legítima.
+        assertion_results: List[Dict[str, Any]] = []
+        if assertions:
+            try:
+                assertion_results = await page.evaluate(_ASSERTION_EVAL_SCRIPT, assertions)
+            except Exception as e:
+                assertion_results = [
+                    {
+                        "selector": item.get("selector"),
+                        "property": item.get("property"),
+                        "expected": item.get("equals", item.get("contains")),
+                        "actual": None,
+                        "passed": False,
+                        "error": str(e),
+                    }
+                    for item in assertions
+                ]
+        assertions_failed = sum(1 for r in assertion_results if not r.get("passed"))
+
         screenshot_bytes = await page.screenshot(type="png", full_page=full_page)
         await browser.close()
 
     b64_image = base64.b64encode(screenshot_bytes).decode("ascii")
+    status = "failed" if any(r.get("status") == "failed" for r in action_results) else "success"
 
     return {
-        "status": "success",
+        "status": status,
         "actions_executed": action_results,
+        "assertions": assertion_results,
+        "assertions_failed": assertions_failed,
         "screenshot_bytes": screenshot_bytes,
         "image_base64": b64_image,
         "image_data_uri": f"data:image/png;base64,{b64_image}",
         "viewport": viewport_name,
+        "viewport_size": {"width": width, "height": height},
         "theme": theme,
         "diagnostics": {
             "console_logs": console_logs,
             "page_errors": page_errors,
         },
     }
+
+
+async def eval_in_page(
+    html_content: str,
+    expression: str,
+    css_content: str = "",
+    js_content: str = "",
+    tokens: Optional[Dict[str, Any]] = None,
+    viewport_name: str = "desktop",
+    theme: str = "light",
+    custom_width: Optional[int] = None,
+    custom_height: Optional[int] = None,
+    await_promise: bool = True,
+    timeout_ms: int = 5000,
+) -> Dict[str, Any]:
+    """Avalia uma expressão JavaScript no contexto real da tela renderizada.
+
+    Somente leitura para a tela (não altera HTML/CSS/JS nem revisões), mas NÃO é
+    sandbox de rede: a página roda com sua origem completa e requisições
+    desconhecidas são continuadas pelo handler de rotas, exatamente como na
+    renderização de screenshot.
+    """
+    vp = VIEWPORT_CONFIGS.get((viewport_name or "desktop").lower(), VIEWPORT_CONFIGS["desktop"])
+    width = custom_width or vp["width"]
+    height = custom_height or vp["height"]
+
+    full_html = build_full_page_html(
+        html_content=html_content,
+        css_content=css_content,
+        js_content=js_content,
+        tokens=tokens,
+        theme=theme,
+    )
+
+    console_logs: List[Dict[str, Any]] = []
+    page_errors: List[str] = []
+    result: Any = None
+    error_info: Optional[Dict[str, Any]] = None
+    ok = False
+    timeout_s = max(int(timeout_ms or 5000), 1) / 1000
+
+    wrapped = (
+        f"async () => {{ return ({expression}); }}"
+        if await_promise
+        else f"() => {{ return ({expression}); }}"
+    )
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
+        )
+        try:
+            context = await browser.new_context(
+                viewport={"width": width, "height": height},
+                device_scale_factor=2,
+            )
+            page = await context.new_page()
+            await _setup_page_network_and_diagnostics(page, console_logs, page_errors)
+
+            try:
+                await page.set_content(full_html, wait_until="domcontentloaded", timeout=10000)
+            except Exception:
+                pass
+
+            await page.wait_for_timeout(250)
+
+            try:
+                result = await asyncio.wait_for(page.evaluate(wrapped), timeout=timeout_s)
+            except Exception as e:
+                # Expressões que são statements (ex.: `throw new Error('boom')`)
+                # não podem ser embrulhadas em `return (...)`; reavalia como corpo.
+                if not _is_eval_syntax_error(e):
+                    raise
+                statement_wrapped = (
+                    f"async () => {{ {expression} }}"
+                    if await_promise
+                    else f"() => {{ {expression} }}"
+                )
+                result = await asyncio.wait_for(page.evaluate(statement_wrapped), timeout=timeout_s)
+            ok = True
+        except asyncio.TimeoutError:
+            error_info = {
+                "message": f"Timeout de {int(timeout_s * 1000)}ms excedido ao avaliar a expressão",
+                "stack": None,
+            }
+        except Exception as e:
+            error_info = _split_eval_error(e)
+        finally:
+            try:
+                await browser.close()
+            except Exception:
+                pass
+
+    serialised = None
+    result_truncated = False
+    truncated = False
+    try:
+        serialised = json.dumps(result, ensure_ascii=False)
+    except Exception:
+        serialised = repr(result)
+        result_truncated = True
+
+    encoded = serialised.encode("utf-8")
+    if len(encoded) > 32768:
+        serialised = encoded[:32768].decode("utf-8", errors="ignore")
+        truncated = True
+
+    out_result: Any = serialised if (result_truncated or truncated) else result
+
+    payload: Dict[str, Any] = {
+        "ok": ok,
+        "result": out_result,
+        "error": error_info,
+        "console_logs": console_logs,
+        "page_errors": page_errors,
+    }
+    if result_truncated:
+        payload["result_truncated"] = True
+    if truncated:
+        payload["truncated"] = True
+    return payload
+
+
+def _is_eval_syntax_error(exc: Exception) -> bool:
+    raw = str(exc) or ""
+    return "SyntaxError" in raw or "Unexpected token" in raw
+
+
+def _split_eval_error(exc: Exception) -> Dict[str, Any]:
+    """Extrai mensagem e stack legíveis de um erro do Playwright."""
+    raw = str(exc) or exc.__class__.__name__
+    first_line = raw.splitlines()[0] if raw.splitlines() else raw
+    match = re.search(r"([A-Za-z]*Error): (.*)", first_line)
+    if match:
+        message = match.group(2).strip()
+    else:
+        message = first_line.replace("page.evaluate: ", "").strip()
+    stack = "\n".join(raw.splitlines()[1:]).strip() or None
+    return {"message": message, "stack": stack}
+
+
+MAX_HANDLER_DISPATCH = 25
+
+HANDLER_CANDIDATE_SELECTOR = (
+    'button, [role="button"], a, input, select, textarea, [onclick], [data-action]'
+)
+
+
+def _group_console_logs(
+    console_logs: List[Dict[str, Any]],
+    filter_by_level: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Agrupa logs de console por (level, texto) preservando a ordem de primeira aparição.
+
+    `console_logs` original continua plano; esta é apenas a visão agrupada.
+    """
+    entries: List[Dict[str, Any]] = []
+    by_level: Dict[str, int] = {}
+    index: Dict[tuple[str, str], int] = {}
+    for log in console_logs:
+        level = str(log.get("type") or "log")
+        text = str(log.get("text") or "")
+        by_level[level] = by_level.get(level, 0) + 1
+        key = (level, text)
+        if key in index:
+            entries[index[key]]["count"] += 1
+        else:
+            index[key] = len(entries)
+            entries.append({"level": level, "text": text, "count": 1})
+    filtered = [entry for entry in entries if entry["level"] == filter_by_level] if filter_by_level else entries
+    return {"entries": entries, "by_level": by_level, "filtered": filtered}
+
+
+async def _dispatch_handlers(page: Page) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
+    """Dispara handlers visíveis com isolamento de falhas (até 25 elementos).
+
+    Instala um coletor de `error` na janela (erros assíncronos de listeners) e
+    bloqueia submits antes de clicar/digitar. Erros nunca propagam: cada um vira
+    um item de `handler_errors`. Navegação (`<a href>` e `data-mb-nav`) é pulada.
+    """
+    handler_errors: List[Dict[str, Any]] = []
+    skipped_navigation: List[Dict[str, Any]] = []
+    handlers_not_dispatched = 0
+    # Instala o coletor de erros de listener e bloqueia submits de formulário.
+    await page.evaluate(
+        """() => {
+            window.__mb_handler_errors = [];
+            window.__mb_dispatch_selector = null;
+            window.addEventListener('error', function (event) {
+                const err = event && event.error;
+                window.__mb_handler_errors.push({
+                    selector: window.__mb_dispatch_selector || null,
+                    message: (event && event.message) || String(err) || 'erro de listener',
+                    stack: (err && err.stack) || ''
+                });
+            });
+            document.addEventListener('submit', function (event) {
+                event.preventDefault();
+            }, true);
+        }"""
+    )
+    total_candidates = await page.evaluate(
+        "(selector) => document.querySelectorAll(selector).length",
+        HANDLER_CANDIDATE_SELECTOR,
+    )
+    handlers_not_dispatched = max(0, total_candidates - MAX_HANDLER_DISPATCH)
+    dispatch_limit = min(total_candidates, MAX_HANDLER_DISPATCH)
+    for idx in range(dispatch_limit):
+        outcome = await page.evaluate(
+            """
+            ({ selector, index }) => {
+                const nodes = Array.from(document.querySelectorAll(selector));
+                const el = nodes[index];
+                if (!el) return { status: 'missing', selector: null };
+                const buildSelector = (node) => {
+                    if (node.id) return '#' + (window.CSS && CSS.escape ? CSS.escape(node.id) : node.id);
+                    const parts = [];
+                    let cur = node;
+                    while (cur && cur.nodeType === 1 && parts.length < 8) {
+                        let part = cur.tagName.toLowerCase();
+                        if (cur.id) {
+                            parts.unshift('#' + (window.CSS && CSS.escape ? CSS.escape(cur.id) : cur.id));
+                            break;
+                        }
+                        const parent = cur.parentElement;
+                        if (parent) {
+                            const same = Array.from(parent.children).filter(
+                                (child) => child.tagName === cur.tagName
+                            );
+                            if (same.length > 1) part += ':nth-of-type(' + (same.indexOf(cur) + 1) + ')';
+                        }
+                        parts.unshift(part);
+                        cur = cur.parentElement;
+                    }
+                    return parts.join(' > ');
+                };
+                const nodeSelector = buildSelector(el);
+                const rects = el.getClientRects();
+                const position = window.getComputedStyle(el).position;
+                if (rects.length === 0 || (el.offsetParent === null && position !== 'fixed')) {
+                    return { status: 'hidden', selector: nodeSelector };
+                }
+                const tag = el.tagName.toLowerCase();
+                const href = el.getAttribute('href');
+                if (tag === 'a' && href && href.trim()) {
+                    return { status: 'skip', selector: nodeSelector, reason: 'link de navegação' };
+                }
+                if (el.hasAttribute('data-mb-nav')) {
+                    return { status: 'skip', selector: nodeSelector, reason: 'navegação mock' };
+                }
+                window.__mb_dispatch_selector = nodeSelector;
+                window.__mb_handler_errors = [];
+                const syncErrors = [];
+                try {
+                    if (tag === 'input' || tag === 'select' || tag === 'textarea') {
+                        el.focus();
+                        el.dispatchEvent(new Event('input', { bubbles: true }));
+                        if (tag === 'select' || tag === 'input') {
+                            el.dispatchEvent(new Event('change', { bubbles: true }));
+                        }
+                    } else {
+                        el.click();
+                    }
+                } catch (err) {
+                    syncErrors.push({
+                        selector: nodeSelector,
+                        message: (err && err.message) || String(err),
+                        stack: (err && err.stack) || ''
+                    });
+                }
+                const collected = window.__mb_handler_errors.slice();
+                window.__mb_handler_errors = [];
+                return {
+                    status: 'dispatched',
+                    selector: nodeSelector,
+                    errors: syncErrors.concat(collected)
+                };
+            }
+            """,
+            {"selector": HANDLER_CANDIDATE_SELECTOR, "index": idx},
+        )
+        if not outcome:
+            continue
+        if outcome.get("status") == "skip":
+            skipped_navigation.append(
+                {"selector": outcome.get("selector"), "reason": outcome.get("reason")}
+            )
+            continue
+        if outcome.get("status") != "dispatched":
+            continue
+        for err in outcome.get("errors") or []:
+            handler_errors.append(
+                {
+                    "selector": err.get("selector") or outcome.get("selector"),
+                    "error": {
+                        "message": err.get("message") or "erro desconhecido no handler",
+                        "stack": err.get("stack") or "",
+                    },
+                }
+            )
+        # Coleta erros assíncronos (setTimeout/promises) disparados pelo handler.
+        await page.wait_for_timeout(20)
+        async_errors = await page.evaluate(
+            """() => {
+                const pending = window.__mb_handler_errors || [];
+                window.__mb_handler_errors = [];
+                return pending;
+            }"""
+        )
+        for err in async_errors or []:
+            handler_errors.append(
+                {
+                    "selector": err.get("selector") or outcome.get("selector"),
+                    "error": {
+                        "message": err.get("message") or "erro desconhecido no handler",
+                        "stack": err.get("stack") or "",
+                    },
+                }
+            )
+    return handler_errors, skipped_navigation, handlers_not_dispatched
 
 
 async def diagnose_screen_structure(
@@ -589,11 +1299,20 @@ async def diagnose_screen_structure(
     tokens: Optional[Dict[str, Any]] = None,
     viewport_name: str = "desktop",
     theme: str = "light",
+    trigger_handlers: bool = True,
+    filter_by_level: Optional[str] = None,
+    custom_width: Optional[int] = None,
+    custom_height: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Inspeciona a tela, listando scripts, ordem de carga, elementos interativos e erros de console."""
+    """Inspeciona a tela, listando scripts, ordem de carga, elementos interativos e erros de console.
+
+    Quando `trigger_handlers` é verdadeiro, dispara de forma segura os handlers dos
+    primeiros elementos interativos visíveis (até 25) para revelar erros que só
+    acontecem no clique — exatamente a classe do atrito A1 que `pageerror` não vê.
+    """
     vp = VIEWPORT_CONFIGS.get(viewport_name.lower(), VIEWPORT_CONFIGS["desktop"])
-    width = vp["width"]
-    height = vp["height"]
+    width = custom_width or vp["width"]
+    height = custom_height or vp["height"]
 
     full_html = build_full_page_html(
         html_content=html_content,
@@ -611,61 +1330,86 @@ async def diagnose_screen_structure(
             headless=True,
             args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
         )
-        context = await browser.new_context(
-            viewport={"width": width, "height": height},
-        )
-        page = await context.new_page()
-        await _setup_page_network_and_diagnostics(page, console_logs, page_errors)
-
         try:
-            await page.set_content(full_html, wait_until="domcontentloaded", timeout=10000)
-        except Exception as e:
-            page_errors.append(f"Timeout ou erro no carregamento do DOM: {str(e)}")
+            context = await browser.new_context(
+                viewport={"width": width, "height": height},
+                device_scale_factor=2,
+            )
+            page = await context.new_page()
+            await _setup_page_network_and_diagnostics(page, console_logs, page_errors)
 
-        await page.wait_for_timeout(300)
+            try:
+                await page.set_content(full_html, wait_until="domcontentloaded", timeout=10000)
+            except Exception as e:
+                page_errors.append(f"Timeout ou erro no carregamento do DOM: {str(e)}")
 
-        # Inspeciona elementos interativos
-        interactive_elements = await page.evaluate("""
-            () => {
-                const list = [];
-                const nodes = document.querySelectorAll('button, a, input, select, textarea, [data-mb-nav], [data-action], [data-mb-action], [onclick], [role="button"]');
-                nodes.forEach((el, idx) => {
-                    if (idx < 50) {
-                        list.push({
-                            tag: el.tagName.toLowerCase(),
-                            id: el.id || null,
-                            text: (el.innerText || el.value || '').trim().slice(0, 50),
-                            classes: el.className || null,
-                            nav: el.getAttribute('data-mb-nav') || null,
-                            action: el.getAttribute('data-action') || el.getAttribute('data-mb-action') || null,
-                            has_onclick: !!el.getAttribute('onclick'),
-                            visible: el.offsetParent !== null
-                        });
-                    }
-                });
-                return list;
-            }
-        """)
+            await page.wait_for_timeout(300)
 
-        script_tags = await page.evaluate("""
-            () => {
-                const scripts = [];
-                document.querySelectorAll('script').forEach(s => {
-                    scripts.push({
-                        src: s.src || null,
-                        inline: !s.src,
-                        length: s.innerText ? s.innerText.length : 0
+            # Dispara handlers de forma isolada para revelar erros só visíveis no clique.
+            handler_errors: List[Dict[str, Any]] = []
+            skipped_navigation: List[Dict[str, Any]] = []
+            handlers_not_dispatched = 0
+            if trigger_handlers:
+                # Exceções de listener chegam ao `pageerror` do Playwright; elas pertencem
+                # a `handler_errors` e não devem poluir `page_errors` (falhas de carga).
+                page_errors_before_dispatch = len(page_errors)
+                handler_errors, skipped_navigation, handlers_not_dispatched = await _dispatch_handlers(page)
+                await page.wait_for_timeout(50)
+                del page_errors[page_errors_before_dispatch:]
+
+            # Inspeciona elementos interativos
+            interactive_elements = await page.evaluate("""
+                () => {
+                    const list = [];
+                    const nodes = document.querySelectorAll('button, a, input, select, textarea, [data-mb-nav], [data-action], [data-mb-action], [onclick], [role="button"]');
+                    nodes.forEach((el, idx) => {
+                        if (idx < 50) {
+                            list.push({
+                                tag: el.tagName.toLowerCase(),
+                                id: el.id || null,
+                                text: (el.innerText || el.value || '').trim().slice(0, 50),
+                                classes: el.className || null,
+                                nav: el.getAttribute('data-mb-nav') || null,
+                                action: el.getAttribute('data-action') || el.getAttribute('data-mb-action') || null,
+                                has_onclick: !!el.getAttribute('onclick'),
+                                visible: el.offsetParent !== null
+                            });
+                        }
                     });
-                });
-                return scripts;
-            }
-        """)
+                    return list;
+                }
+            """)
 
-        await browser.close()
+            script_tags = await page.evaluate("""
+                () => {
+                    const scripts = [];
+                    document.querySelectorAll('script').forEach(s => {
+                        scripts.push({
+                            src: s.src || null,
+                            inline: !s.src,
+                            length: s.innerText ? s.innerText.length : 0
+                        });
+                    });
+                    return scripts;
+                }
+            """)
+
+        finally:
+            try:
+                await browser.close()
+            except Exception:
+                pass
+
+    # O lint de escopo é consultivo: uma falha do linter nunca deve quebrar o diagnóstico.
+    try:
+        js_scope = lint_js_scope(html_content, js_content or "")
+    except Exception:
+        js_scope = []
 
     return {
         "status": "success",
         "viewport": viewport_name,
+        "viewport_size": {"width": width, "height": height},
         "theme": theme,
         "diagnostics": {
             "page_errors": page_errors,
@@ -681,6 +1425,11 @@ async def diagnose_screen_structure(
             "count": len(interactive_elements),
             "elements": interactive_elements,
         },
+        "handler_errors": handler_errors,
+        "skipped_navigation": skipped_navigation,
+        "handlers_not_dispatched": handlers_not_dispatched,
+        "console_groups": _group_console_logs(console_logs, filter_by_level),
+        "js_scope": js_scope,
     }
 
 
@@ -742,22 +1491,29 @@ def audit_screen_rules(
     markup_only = re.sub(r"<script\b[^>]*>.*?</script>", "", html, flags=re.S | re.I)
     markup_only = re.sub(r"<style\b[^>]*>.*?</style>", "", markup_only, flags=re.S | re.I)
     markup_only = re.sub(r"<!--.*?-->", "", markup_only, flags=re.S)
-    unclosed_tags = []
-    for tag in ["div", "section", "main", "nav", "article", "header", "footer"]:
-        opens = len(re.findall(rf"<{tag}\b", markup_only, re.IGNORECASE))
-        closes = len(re.findall(rf"</{tag}>", markup_only, re.IGNORECASE))
-        if opens != closes:
-            unclosed_tags.append({"tag": tag, "opened": opens, "closed": closes})
+    # Guard de regressão (IS-6/GAP-6): a normalização acima permanece como contrato fixo.
+    # O parser de `check_structure` já trata <script>/<style> como CDATA e ignora comentários,
+    # portanto analisa o HTML original (posições reais) e não o texto normalizado.
+    _ = markup_only
+    structural = check_structure(html)
 
-    if unclosed_tags:
+    if structural["issues"]:
+        first_issue = structural["issues"][0]
+        details = first_issue["details"]
+        unclosed_tags = [{"tag": details["tag"], "opened": details["opened"], "closed": details["closed"]}]
         issues.append({
             "rule": "structural_integrity",
-            "severity": "warn",
-            "message": f"Divergência no fechamento de tags: {unclosed_tags}"
+            "severity": first_issue["severity"],
+            "message": first_issue["message"],
+            "details": details,
         })
-        checks["structural_integrity"] = {"status": "warn", "discrepancies": unclosed_tags}
+        checks["structural_integrity"] = {
+            "status": "fail",
+            "discrepancies": unclosed_tags,
+            **details,
+        }
     else:
-        checks["structural_integrity"] = {"status": "pass", "message": "Tags principais balanceadas"}
+        checks["structural_integrity"] = {"status": "pass", "message": "Tags balanceadas"}
 
     overall_status = "pass"
     if any(i["severity"] == "error" for i in issues):
