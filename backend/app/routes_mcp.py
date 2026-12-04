@@ -1,8 +1,8 @@
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
-from pydantic import BaseModel, Field
-from typing import Dict, Any, List, Optional
+from pydantic import BaseModel, ConfigDict, Field
+from typing import Dict, Any, List, Optional, Union
 from datetime import datetime, timedelta
 import base64
 import hashlib
@@ -26,6 +26,7 @@ from app.models import (
     Asset,
     DataScenario,
     Comment,
+    ProjectComponent,
 )
 from app.routes_auth import get_current_user, require_editor
 from app.timeutils import utcnow
@@ -35,14 +36,22 @@ from app.routes_assets import generate_asset_signature
 from app.ws import broadcaster
 from app.screen_renderer import (
     render_screen_screenshot,
+    render_screen_element,
+    scroll_screen_to,
     simulate_element_interaction,
     simulate_sequence_interactions,
     diagnose_screen_structure,
+    eval_in_page,
     audit_screen_rules,
     compare_rendered_screens,
 )
 from app.design_corpus import parse_design_corpus, DesignCorpusError, nest_tokens
 from app.routes_projects import apply_design_corpus_to_project
+from app.html_structure import check_structure
+from app.html_ops import OpError, apply_ops, _select
+from app.html_escape import escape_for_text, normalize_textual_scripts
+from app.mcp_instructions import MCP_SERVER_INSTRUCTIONS
+from app.agent.htmlkit import _ensure_unique_mb_ids
 
 router = APIRouter(tags=["mcp"])
 logger = logging.getLogger(__name__)
@@ -63,6 +72,20 @@ def build_public_url(request: Optional[Request], path_with_query: str) -> str:
 def hash_mcp_key(raw_key: str) -> str:
     """Gera hash SHA-256 seguro da chave de API MCP para armazenamento no banco."""
     return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+
+
+def _resolve_viewport(viewport: Optional[Union[str, Dict[str, int]]]) -> tuple[str, Optional[int], Optional[int]]:
+    """Normaliza o viewport único dos tools MCP em (preset, largura, altura).
+
+    Aceita um preset (`desktop`, `tablet`, `mobile`) ou um objeto
+    `{"width", "height"}` para dimensões arbitrárias. Quando o objeto é usado,
+    o preset cai em `desktop` apenas como fallback do nome.
+    """
+    if isinstance(viewport, dict):
+        return "desktop", viewport.get("width"), viewport.get("height")
+    if isinstance(viewport, str) and viewport:
+        return viewport, None, None
+    return "desktop", None, None
 
 
 # ============================================================================
@@ -126,22 +149,63 @@ class MCPRestoreScreenRevisionRequest(BaseModel):
     revision: int
 
 
+class MCPGrepScreenRequest(BaseModel):
+    screen_id: str
+    pattern: str
+    regex: bool = False
+    case_sensitive: bool = False
+    context_chars: int = 80
+    include: Optional[List[str]] = None
+    max_matches: int = 50
+
+
 class MCPRenderScreenStateRequest(BaseModel):
     screen_id: str
     actions: List[Dict[str, Any]]
-    viewport: Optional[str] = "desktop"
+    viewport: Optional[Union[str, Dict[str, int]]] = "desktop"
     theme: Optional[str] = "light"
     full_page: Optional[bool] = False
+    assertions: Optional[List[Dict[str, Any]]] = None
+
+
+class MCPRenderElementRequest(BaseModel):
+    screen_id: str
+    selector: str
+    viewport: Optional[Union[str, Dict[str, int]]] = None
+    theme: Optional[str] = None
+    padding: Optional[int] = 0
+    custom_width: Optional[int] = None
+    custom_height: Optional[int] = None
+
+
+class MCPScrollToRequest(BaseModel):
+    screen_id: str
+    selector: Optional[str] = None
+    element_mb_id: Optional[str] = None
+    viewport: Optional[Union[str, Dict[str, int]]] = None
+    theme: str = "light"
+    behavior: str = "auto"
 
 
 class MCPDiagnoseScreenRequest(BaseModel):
     screen_id: str
-    viewport: Optional[str] = "desktop"
+    viewport: Optional[Union[str, Dict[str, int]]] = "desktop"
     theme: Optional[str] = "light"
+    trigger_handlers: Optional[bool] = True
+    filter_by_level: Optional[str] = None
 
 
 class MCPValidateScreenRequest(BaseModel):
     screen_id: str
+
+
+class MCPEvalInPageRequest(BaseModel):
+    screen_id: str
+    expression: str
+    viewport: Optional[Union[str, Dict[str, int]]] = None
+    theme: Optional[str] = "light"
+    await_promise: Optional[bool] = True
+    timeout_ms: Optional[int] = 5000
 
 
 class MCPImportProjectZipRequest(BaseModel):
@@ -172,18 +236,46 @@ class MCPDeleteScreenRequest(BaseModel):
 
 
 class MCPPatchRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
     screen_id: str
     element_mb_id: str
     new_html_snippet: str
     change_summary: Optional[str] = "Alteração via MCP Agent"
+    validate_html: Optional[bool] = Field(default=False, alias="validate")
 
 
 class MCPUpdateScreenHTMLRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
     screen_id: str
     html_content: str
     change_summary: Optional[str] = "Atualização via MCP Agent"
     css_content: Optional[str] = None
     js_content: Optional[str] = None
+    validate_html: Optional[bool] = Field(default=False, alias="validate")
+    protect_component_html: Optional[bool] = True
+    allow_component_edit: Optional[bool] = False
+
+
+class MCPEditScreenHTMLRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    screen_id: str
+    ops: List[Dict[str, Any]]
+    change_summary: Optional[str] = "Edição por ops via MCP Agent"
+    protect_component_html: Optional[bool] = True
+    allow_component_edit: Optional[bool] = False
+    ensure_mb_ids: Optional[bool] = False
+    validate_html: Optional[bool] = Field(default=True, alias="validate")
+
+
+class MCPSetCodeSnippetRequest(BaseModel):
+    screen_id: str
+    selector: str
+    code: str
+    language: Optional[str] = None
+    change_summary: Optional[str] = "Snippet de código via MCP Agent"
 
 
 class MCPBatchScreenItem(BaseModel):
@@ -230,7 +322,7 @@ class MCPValidateHTMLRequest(BaseModel):
 
 class MCPRenderScreenshotRequest(BaseModel):
     screen_id: str
-    viewport: Optional[str] = "desktop"
+    viewport: Optional[Union[str, Dict[str, int]]] = "desktop"
     theme: Optional[str] = "light"
     full_page: Optional[bool] = False
 
@@ -241,7 +333,7 @@ class MCPInteractElementRequest(BaseModel):
     selector: Optional[str] = None
     action: Optional[str] = "click"
     input_value: Optional[str] = None
-    viewport: Optional[str] = "desktop"
+    viewport: Optional[Union[str, Dict[str, int]]] = "desktop"
     theme: Optional[str] = "light"
     capture_screenshot: Optional[bool] = True
 
@@ -273,6 +365,19 @@ class MCPGetComponentLibraryRequest(BaseModel):
     query: Optional[str] = None
     include_html: Optional[bool] = True
     include_presets: Optional[bool] = True
+
+
+class MCPGetComponentSourceRequest(BaseModel):
+    project_id: Optional[str] = None
+    component_id: str
+
+
+class MCPSetComponentSourceRequest(BaseModel):
+    project_id: Optional[str] = None
+    component_id: str
+    source_html: str
+    propagate: Optional[bool] = True
+    change_summary: Optional[str] = "Componente atualizado via MCP"
 
 
 class MCPCompareScreensRequest(BaseModel):
@@ -364,6 +469,8 @@ class ScreenHTMLValidator(HTMLParser):
         self.errors: List[str] = []
         self.warnings: List[str] = []
         self.mb_ids: List[str] = []
+        self.duplicate_ids: List[str] = []
+        self.structured_errors: List[dict] = []
         self.total_tags: int = 0
         self.void_tags = {
             "area",
@@ -391,6 +498,16 @@ class ScreenHTMLValidator(HTMLParser):
         if mb_id:
             if mb_id in self.mb_ids:
                 self.warnings.append(f"Identificador duplicado encontrado: '{mb_id}'")
+                if mb_id not in self.duplicate_ids:
+                    self.duplicate_ids.append(mb_id)
+                    self.structured_errors.append(
+                        {
+                            "rule": "duplicate_id",
+                            "severity": "error",
+                            "message": f"Identificador duplicado encontrado: '{mb_id}'",
+                            "details": {"id": mb_id},
+                        }
+                    )
             else:
                 self.mb_ids.append(mb_id)
 
@@ -434,6 +551,73 @@ class ScreenHTMLValidator(HTMLParser):
         while self.stack:
             tag, pos = self.stack.pop()
             self.errors.append(f"Tag <{tag}> aberta na linha {pos[0]} não foi fechada")
+
+
+_DUPLICATE_ID_WARNING_RE = re.compile(r"Identificador duplicado encontrado: '([^']+)'")
+PARTIAL_MARKER_RE = re.compile(
+    r"<!--\s*(?:PARTIAL|COMPONENT):([a-zA-Z0-9_\-]+)\s*-->(.*?)<!--\s*/(?:PARTIAL|COMPONENT):\1\s*-->",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _gate_html_write(html: str) -> None:
+    """Barreira de validação das escritas MCP: recusa `id` duplicado e HTML estruturalmente inválido."""
+    source = html or ""
+    validator = ScreenHTMLValidator()
+    try:
+        validator.feed(source)
+        validator.finalize()
+    except Exception as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "structural_integrity", "message": f"Falha ao analisar o HTML: {exc}"},
+        ) from exc
+
+    duplicates: List[str] = list(getattr(validator, "duplicate_ids", []) or [])
+    for warning in validator.warnings:
+        match = _DUPLICATE_ID_WARNING_RE.search(warning)
+        if match and match.group(1) not in duplicates:
+            duplicates.append(match.group(1))
+    if duplicates:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "duplicate_id",
+                "ids": duplicates,
+                "message": f"Identificador duplicado no HTML: {', '.join(duplicates)}",
+            },
+        )
+
+    structural = check_structure(source)
+    errors = [issue for issue in structural.get("issues") or [] if issue.get("severity") == "error"]
+    if errors:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "structural_integrity",
+                "issues": errors[:10],
+                "message": "HTML estruturalmente inválido após a edição",
+            },
+        )
+
+
+def _partial_marker_spans(html: str) -> List[Dict[str, Any]]:
+    """Offsets das regiões `<!-- PARTIAL:name -->...<!-- /PARTIAL:name -->` (nunca aninhadas por completo)."""
+    return [
+        {"name": match.group(1), "start": match.start(), "end": match.end()}
+        for match in PARTIAL_MARKER_RE.finditer(html or "")
+    ]
+
+
+def _partial_bodies(html: str) -> Dict[str, str]:
+    """Corpo de cada partial: o texto entre `<!-- PARTIAL:name -->` e `<!-- /PARTIAL:name -->`."""
+    source = html or ""
+    bodies: Dict[str, str] = {}
+    for span in _partial_marker_spans(source):
+        match = PARTIAL_MARKER_RE.match(source, span["start"], span["end"])
+        if match:
+            bodies[match.group(1)] = match.group(2)
+    return bodies
 
 
 # ============================================================================
@@ -816,6 +1000,27 @@ MCP_TOOLS_SPEC = [
         },
     },
     {
+        "name": "grep_screen",
+        "description": "Busca textual dentro de UMA tela (html, css, js) e devolve apenas as ocorrências com linha, coluna, trecho e o texto casado, sem baixar o documento. Use para saber onde um trecho aparece em vez de chamar get_screen.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "screen_id": {"type": "string", "description": "ID da tela a pesquisar."},
+                "pattern": {"type": "string", "description": "Texto procurado (literal por padrão; expressão regular quando regex=true)."},
+                "regex": {"type": "boolean", "description": "Se verdadeiro, trata pattern como expressão regular Python. Default: false (substring literal)."},
+                "case_sensitive": {"type": "boolean", "description": "Se verdadeiro, diferencia maiúsculas de minúsculas. Default: false."},
+                "context_chars": {"type": "integer", "description": "Quantidade de caracteres de contexto antes e depois de cada ocorrência. Default: 80."},
+                "include": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": ["html", "css", "js"]},
+                    "description": "Campos a pesquisar. Default: ['html', 'css', 'js'].",
+                },
+                "max_matches": {"type": "integer", "description": "Máximo de ocorrências devolvidas; excedentes marcam truncated=true. Default: 50."},
+            },
+            "required": ["screen_id", "pattern"],
+        },
+    },
+    {
         "name": "create_screen",
         "description": "Cria uma nova tela em um canvas ou projeto especificado.",
         "inputSchema": {
@@ -867,8 +1072,90 @@ MCP_TOOLS_SPEC = [
                 "element_mb_id": {"type": "string", "description": "data-mb-id ou id do elemento alvo."},
                 "new_html_snippet": {"type": "string", "description": "Novo snippet HTML substituto."},
                 "change_summary": {"type": "string", "description": "Descrição resumida da alteração para o histórico."},
+                "validate": {
+                    "type": "boolean",
+                    "description": (
+                        "Validação opcional (default false) que rejeita id/data-mb-id duplicado e HTML "
+                        "estruturalmente inválido antes de persistir; observe que ensure_mb_ids NÃO repara "
+                        "colisão de id (renomeia apenas data-mb-id)."
+                    ),
+                },
             },
             "required": ["screen_id", "element_mb_id", "new_html_snippet"],
+        },
+    },
+    {
+        "name": "edit_screen_html",
+        "description": (
+            "Aplica operações cirúrgicas (ops) no HTML de uma tela de forma transacional: "
+            "ou todas são aplicadas, ou nenhuma é e a tela permanece byte a byte igual. "
+            "Prefira esta ferramenta a update_screen_html para editar um texto, atributo ou regra CSS. "
+            "Formas de op: "
+            "replace {op, find, replace, find_nth?}; "
+            "delete {op, find, find_nth?}; "
+            "insert_before/insert_after {op, anchor, html, anchor_nth?}; "
+            "set_attr {op, selector, name, value, nth?}; "
+            "set_text {op, selector, text, nth?}; "
+            "replace_css_rule {op, selector, property, value, nth?}. "
+            "Contratos: `replace` é literal (nunca interpreta $&, $$ ou $1); "
+            "`find_nth`/`anchor_nth` são 1-based; "
+            "um `find` com mais de uma ocorrência sem `find_nth` falha a chamada inteira "
+            "(HTTP 422 com occurrences), nunca escolhe a primeira. "
+            "Edições dentro de <!-- PARTIAL:x --> são recusadas por padrão (HTTP 409): use set_component_source "
+            "ou allow_component_edit=true. A resposta traz status, revision, applied_ops e diff de caracteres — nunca o HTML."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "screen_id": {"type": "string", "description": "ID da tela."},
+                "ops": {
+                    "type": "array",
+                    "description": "Lista ordenada de operações; cada uma vê a saída da anterior. Qualquer falha desfaz todas.",
+                    "items": {"type": "object"},
+                },
+                "change_summary": {"type": "string", "description": "Resumo da alteração para o histórico (truncado em 255)."},
+                "protect_component_html": {
+                    "type": "boolean",
+                    "description": "Recusa ops que tocam a região de um partial (default true).",
+                },
+                "allow_component_edit": {
+                    "type": "boolean",
+                    "description": "Permite editar dentro de partials, ignorando protect_component_html (default false).",
+                },
+                "ensure_mb_ids": {
+                    "type": "boolean",
+                    "description": "Injeta/renomeia data-mb-id para ficarem únicos antes de validar (default false).",
+                },
+                "validate": {
+                    "type": "boolean",
+                    "description": "Valida id duplicado e integridade estrutural antes de persistir (default true).",
+                },
+            },
+            "required": ["screen_id", "ops"],
+        },
+    },
+    {
+        "name": "set_code_snippet",
+        "description": (
+            "Cola um snippet de código como TEXTO no elemento alvo, nunca como markup. "
+            "O código é escapado com entidades numéricas para você (&#60; para '<' e &#62; para '>'), "
+            "então '<script src=\"...\">' fica como texto literal e não executa. "
+            "O conteúdo atual do elemento é substituído integralmente pelo texto escapado. "
+            "selector aceita a sintaxe das ops de selector (tag, #id, .classe, [attr], [attr=valor]). "
+            "Sem ocorrência: HTTP 404 selector_not_found. Mais de uma: HTTP 422 ambiguous_selector com occurrences. "
+            "`language` é aceito por compatibilidade e é informativo: não altera o markup armazenado. "
+            "A resposta traz status, revision, selector e escaped_length — nunca o HTML."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "screen_id": {"type": "string", "description": "ID da tela."},
+                "selector": {"type": "string", "description": "CSS selector do elemento alvo (ex: pre.snippet)."},
+                "code": {"type": "string", "description": "Snippet de código a exibir como texto (escapado para você)."},
+                "language": {"type": "string", "description": "Linguagem do snippet (informativa; não altera o markup armazenado)."},
+                "change_summary": {"type": "string", "description": "Resumo da alteração para o histórico (truncado em 255)."},
+            },
+            "required": ["screen_id", "selector", "code"],
         },
     },
     {
@@ -882,6 +1169,25 @@ MCP_TOOLS_SPEC = [
                 "change_summary": {"type": "string", "description": "Resumo explicativo da alteração."},
                 "css_content": {"type": "string", "description": "Código CSS atualizado (opcional)."},
                 "js_content": {"type": "string", "description": "Código JS atualizado (opcional)."},
+                "protect_component_html": {
+                    "type": "boolean",
+                    "description": (
+                        "Recusa a atualização (HTTP 409) quando o corpo de um partial existente "
+                        "muda em relação ao HTML armazenado; presença de marcador sozinha não recusa (default true)."
+                    ),
+                },
+                "allow_component_edit": {
+                    "type": "boolean",
+                    "description": "Permite reescrever o corpo de partials, ignorando protect_component_html (default false).",
+                },
+                "validate": {
+                    "type": "boolean",
+                    "description": (
+                        "Validação opcional (default false) que rejeita id/data-mb-id duplicado e HTML "
+                        "estruturalmente inválido antes de persistir; observe que ensure_mb_ids NÃO repara "
+                        "colisão de id (renomeia apenas data-mb-id)."
+                    ),
+                },
             },
             "required": ["screen_id", "html_content"],
         },
@@ -997,9 +1303,11 @@ MCP_TOOLS_SPEC = [
             "properties": {
                 "screen_id": {"type": "string", "description": "ID da tela para captura visual."},
                 "viewport": {
-                    "type": "string",
-                    "enum": ["desktop", "tablet", "mobile"],
-                    "description": "Tamanho do viewport (desktop: 1440x900, tablet: 768x1024, mobile: 375x812). Padrão: desktop.",
+                    "description": "Preset ('desktop', 'tablet', 'mobile') ou objeto {\"width\", \"height\"}.",
+                    "oneOf": [
+                        {"type": "string", "enum": ["desktop", "tablet", "mobile"]},
+                        {"type": "object", "required": ["width", "height"], "properties": {"width": {"type": "integer"}, "height": {"type": "integer"}}}
+                    ]
                 },
                 "theme": {
                     "type": "string",
@@ -1039,9 +1347,11 @@ MCP_TOOLS_SPEC = [
                     "description": "Texto a preencher caso a ação seja 'input'.",
                 },
                 "viewport": {
-                    "type": "string",
-                    "enum": ["desktop", "tablet", "mobile"],
-                    "description": "Tamanho do viewport (desktop, tablet, mobile).",
+                    "description": "Preset ('desktop', 'tablet', 'mobile') ou objeto {\"width\", \"height\"}.",
+                    "oneOf": [
+                        {"type": "string", "enum": ["desktop", "tablet", "mobile"]},
+                        {"type": "object", "required": ["width", "height"], "properties": {"width": {"type": "integer"}, "height": {"type": "integer"}}}
+                    ]
                 },
                 "theme": {
                     "type": "string",
@@ -1070,7 +1380,7 @@ MCP_TOOLS_SPEC = [
     },
     {
         "name": "render_screen_state",
-        "description": "Executa uma sequência ordenada de ações interativas (click, input, hover, wait) e captura a screenshot do estado final.",
+        "description": "Executa uma sequência ordenada de ações interativas (click, input, hover, wait) e captura a screenshot do estado final. Aceita viewport preset ou objeto {width,height} e assertions para verificar o DOM resultante sem adivinhar o estado.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1089,24 +1399,150 @@ MCP_TOOLS_SPEC = [
                         }
                     }
                 },
-                "viewport": {"type": "string", "enum": ["desktop", "tablet", "mobile"]},
+                "viewport": {
+                    "description": "Preset ('desktop', 'tablet', 'mobile') ou objeto {\"width\", \"height\"}.",
+                    "oneOf": [
+                        {"type": "string", "enum": ["desktop", "tablet", "mobile"]},
+                        {"type": "object", "required": ["width", "height"], "properties": {"width": {"type": "integer"}, "height": {"type": "integer"}}}
+                    ]
+                },
                 "theme": {"type": "string", "enum": ["light", "dark"]},
-                "full_page": {"type": "boolean"}
+                "full_page": {"type": "boolean"},
+                "assertions": {
+                    "type": "array",
+                    "description": "Verificações do DOM após a sequência. Ex: [{'selector': '#out', 'property': 'text', 'equals': 'Accert'}]. Não alteram 'status'; falhas aparecem em 'assertions'/'assertions_failed'.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "selector": {"type": "string", "description": "Seletor CSS do elemento."},
+                            "property": {"type": "string", "enum": ["text", "value", "hidden", "class", "style", "count"]},
+                            "equals": {"description": "Valor esperado (comparação estrita)."},
+                            "contains": {"type": "string", "description": "Substring esperada."},
+                            "style_property": {"type": "string", "description": "Propriedade CSS quando 'property' é 'style'."}
+                        },
+                        "required": ["selector", "property"]
+                    }
+                }
             },
             "required": ["screen_id", "actions"],
         },
     },
     {
-        "name": "diagnose_screen",
-        "description": "Inspeciona scripts, ordem de carga, elementos interativos e erros de console do navegador para a tela.",
+        "name": "render_screen_element",
+        "description": "Renderiza a tela e captura apenas o elemento apontado por seletor CSS, retornando um PNG recortado do tamanho do elemento (base64 e imagem nativa MCP) para revisão visual barata de widgets pequenos.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "screen_id": {"type": "string", "description": "ID da tela."},
-                "viewport": {"type": "string", "enum": ["desktop", "tablet", "mobile"]},
-                "theme": {"type": "string", "enum": ["light", "dark"]}
+                "selector": {"type": "string", "description": "Seletor CSS do elemento a capturar (ex.: '#box', 'button.primary')."},
+                "viewport": {
+                    "description": "Preset ('desktop', 'tablet', 'mobile') ou objeto {\"width\", \"height\"}.",
+                    "oneOf": [
+                        {"type": "string", "enum": ["desktop", "tablet", "mobile"]},
+                        {
+                            "type": "object",
+                            "properties": {
+                                "width": {"type": "integer"},
+                                "height": {"type": "integer"}
+                            },
+                            "required": ["width", "height"]
+                        }
+                    ]
+                },
+                "theme": {"type": "string", "enum": ["light", "dark"]},
+                "padding": {"type": "integer", "description": "Margem em pixels CSS ao redor do elemento (padrão 0)."},
+                "custom_width": {"type": "integer", "description": "Largura customizada da viewport (sobrepõe o objeto viewport)."},
+                "custom_height": {"type": "integer", "description": "Altura customizada da viewport (sobrepõe o objeto viewport)."}
+            },
+            "required": ["screen_id", "selector"],
+        },
+    },
+    {
+        "name": "scroll_to",
+        "description": "Rola a página até um alvo (seletor CSS ou element_mb_id) e captura um PNG da viewport com o elemento em contexto. A rolagem é pura: nunca clica, foca, dá hover nem dispara eventos, então o estado capturado é real. Use em vez de clicar só para levar um elemento à vista.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "screen_id": {"type": "string", "description": "ID da tela."},
+                "selector": {"type": "string", "description": "Seletor CSS do alvo (ex.: '#target', 'button.primary'). Tem precedência sobre element_mb_id."},
+                "element_mb_id": {"type": "string", "description": "ID mb do elemento (data-mb-id ou id); alternativa a selector."},
+                "viewport": {
+                    "description": "Preset ('desktop', 'tablet', 'mobile') ou objeto {\"width\", \"height\"}.",
+                    "oneOf": [
+                        {"type": "string", "enum": ["desktop", "tablet", "mobile"]},
+                        {
+                            "type": "object",
+                            "properties": {
+                                "width": {"type": "integer"},
+                                "height": {"type": "integer"}
+                            },
+                            "required": ["width", "height"]
+                        }
+                    ]
+                },
+                "theme": {"type": "string", "enum": ["light", "dark"]},
+                "behavior": {"type": "string", "enum": ["auto", "smooth"], "description": "Modo da rolagem (padrão 'auto')."}
             },
             "required": ["screen_id"],
+        },
+    },
+    {
+        "name": "diagnose_screen",
+        "description": "Inspeciona scripts, ordem de carga, elementos interativos e erros de console do navegador para a tela. Por padrão, dispara os handlers visíveis para revelar erros que só ocorrem no clique (handler_errors) e expõe o lint de escopo JS (js_scope).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "screen_id": {"type": "string", "description": "ID da tela."},
+                "viewport": {
+                    "description": "Preset ('desktop', 'tablet', 'mobile') ou objeto {\"width\", \"height\"}.",
+                    "oneOf": [
+                        {"type": "string", "enum": ["desktop", "tablet", "mobile"]},
+                        {"type": "object", "required": ["width", "height"], "properties": {"width": {"type": "integer"}, "height": {"type": "integer"}}}
+                    ]
+                },
+                "theme": {"type": "string", "enum": ["light", "dark"]},
+                "trigger_handlers": {
+                    "type": "boolean",
+                    "description": "Se verdadeiro (padrão), dispara os handlers dos elementos interativos visíveis para capturar erros de listener.",
+                    "default": True
+                },
+                "filter_by_level": {
+                    "type": "string",
+                    "enum": ["error", "warn", "log"],
+                    "description": "Restringe apenas console_groups.filtered a este nível; console_logs e console_groups.entries permanecem completos.",
+                    "nullable": True
+                }
+            },
+            "required": ["screen_id"],
+        },
+    },
+    {
+        "name": "eval_in_page",
+        "description": "Avalia uma expressão JavaScript arbitrária no contexto real da tela renderizada e devolve o resultado serializado. Somente leitura para a tela (não altera HTML/CSS/JS nem revisões). ATENÇÃO: NÃO é sandbox de rede — a página executa com sua origem completa e requisições desconhecidas são continuadas, como na renderização de screenshot.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "screen_id": {"type": "string", "description": "ID da tela."},
+                "expression": {"type": "string", "description": "Expressão JavaScript a avaliar. Ex.: document.querySelectorAll('div').length"},
+                "viewport": {
+                    "description": "Preset ('desktop', 'tablet', 'mobile') ou objeto {\"width\", \"height\"}.",
+                    "oneOf": [
+                        {"type": "string", "enum": ["desktop", "tablet", "mobile"]},
+                        {
+                            "type": "object",
+                            "properties": {
+                                "width": {"type": "integer"},
+                                "height": {"type": "integer"}
+                            },
+                            "required": ["width", "height"]
+                        }
+                    ]
+                },
+                "theme": {"type": "string", "enum": ["light", "dark"]},
+                "await_promise": {"type": "boolean", "description": "Aguardar a resolução de Promises retornadas pela expressão."},
+                "timeout_ms": {"type": "integer", "description": "Timeout da avaliação em milissegundos (padrão 5000)."}
+            },
+            "required": ["screen_id", "expression"],
         },
     },
     {
@@ -1360,6 +1796,43 @@ MCP_TOOLS_SPEC = [
             },
         },
     },
+    {
+        "name": "get_component_source",
+        "description": (
+            "Lê a fonte canônica (HTML) de um componente/partial do projeto e lista em quais telas ele é usado. "
+            "Chame antes de set_component_source para enxergar o raio de impacto."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_id": {"type": "string", "description": "ID do projeto (opcional se a chave MCP for vinculada a um projeto)."},
+                "component_id": {"type": "string", "description": "Identificador do componente/partial (ex: 'sidebar')."},
+            },
+            "required": ["component_id"],
+        },
+    },
+    {
+        "name": "set_component_source",
+        "description": (
+            "Define a fonte canônica (HTML) de um componente/partial e propaga para TODAS as telas do projeto que "
+            "contêm o marcador <!-- PARTIAL:id -->, criando uma revisão por tela afetada. "
+            "RAIO DE IMPACTO: uma chamada bem-sucedida mas com HTML errado reescreve todas as telas consumidoras de uma vez "
+            "(um erro de digitação atinge N telas em vez de 1). Não existe dry-run/preview: consulte "
+            "get_component_source.used_by_screens ANTES de propagar. "
+            "A propagação é tudo-ou-nada: se qualquer tela falhar na substituição, nada é gravado (HTTP 409)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_id": {"type": "string", "description": "ID do projeto (opcional se a chave MCP for vinculada a um projeto)."},
+                "component_id": {"type": "string", "description": "Identificador do componente/partial (ex: 'sidebar')."},
+                "source_html": {"type": "string", "description": "Novo HTML canônico que substituirá o corpo de cada ocorrência do partial."},
+                "propagate": {"type": "boolean", "description": "Se verdadeiro (default), reescreve todas as telas consumidoras. Se falso, grava apenas na fonte canônica."},
+                "change_summary": {"type": "string", "description": "Resumo da alteração registrado em cada revisão (truncado em 255)."},
+            },
+            "required": ["component_id", "source_html"],
+        },
+    },
 ]
 
 
@@ -1379,6 +1852,7 @@ async def mcp_server_info():
         "description": "Mockbird v2 Design & Prototype Agent Server",
         "auth_required": True,
         "auth_type": "Bearer mb_live_...",
+        "instructions": MCP_SERVER_INSTRUCTIONS,
         "tools": MCP_TOOLS_SPEC,
     }
 
@@ -1584,6 +2058,96 @@ async def mcp_get_screen(
         return filtered
 
     return full_data
+
+
+def _grep_line_col(text: str, offset: int) -> tuple:
+    """Converte um offset de caractere em linha e coluna, ambas 1-based."""
+    line = text.count("\n", 0, offset) + 1
+    last_newline = text.rfind("\n", 0, offset)
+    col = offset - last_newline
+    return line, col
+
+
+@router.post("/mcp/tools/grep_screen")
+async def mcp_grep_screen(
+    payload: MCPGrepScreenRequest,
+    auth: Dict[str, Any] = Depends(get_mcp_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    """Busca textual em uma tela e retorna ocorrências com linha/coluna, sem devolver o documento."""
+    if "project:read" not in auth["scopes"] and "screen:read" not in auth["scopes"]:
+        raise HTTPException(
+            status_code=403, detail="Chave MCP sem escopo de leitura de projeto/tela"
+        )
+
+    user = auth["user"]
+    screen = await authorize_screen(payload.screen_id, user, "read", db)
+
+    c_res = await db.execute(select(Canvas).where(Canvas.id == screen.canvas_id))
+    canvas = c_res.scalars().first()
+    if not canvas:
+        raise HTTPException(status_code=404, detail="Canvas da tela não encontrado")
+
+    validate_mcp_project_access(auth, canvas.project_id)
+
+    fields = payload.include or ["html", "css", "js"]
+    sources = {
+        "html": screen.html_content or "",
+        "css": screen.css_content or "",
+        "js": screen.js_content or "",
+    }
+
+    source_pattern = payload.pattern if payload.regex else re.escape(payload.pattern)
+    flags = 0 if payload.case_sensitive else re.IGNORECASE
+    try:
+        matcher = re.compile(source_pattern, flags)
+    except re.error as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "invalid_regex", "message": f"Expressão regular inválida: {exc}"},
+        )
+
+    context_chars = max(int(payload.context_chars or 0), 0)
+    max_matches = payload.max_matches if payload.max_matches is not None else 50
+    if max_matches < 0:
+        max_matches = 0
+
+    matches: List[Dict[str, Any]] = []
+    truncated = False
+
+    for field_name in fields:
+        if field_name not in sources:
+            continue
+        text = sources[field_name]
+        for found in matcher.finditer(text):
+            if len(matches) >= max_matches:
+                truncated = True
+                break
+            start, end = found.span()
+            match_text = found.group(0)
+            if not match_text:
+                # Regex de largura zero não avança; evita loop infinito e série vazia.
+                continue
+            line, col = _grep_line_col(text, start)
+            ctx_start = max(start - context_chars, 0)
+            ctx_end = min(end + context_chars, len(text))
+            matches.append(
+                {
+                    "field": field_name,
+                    "line": line,
+                    "col": col,
+                    "context": text[ctx_start:ctx_end],
+                    "match": match_text,
+                }
+            )
+        if truncated:
+            break
+
+    return {
+        "matches": matches,
+        "total": len(matches),
+        "truncated": truncated,
+    }
 
 
 @router.post("/mcp/tools/create_screen")
@@ -1892,6 +2456,9 @@ async def mcp_patch_screen_element(
 
     new_html = html[:start_idx] + payload.new_html_snippet.strip() + html[end_idx:]
 
+    if payload.validate_html:
+        _gate_html_write(new_html)
+
     screen.html_content = new_html
     screen.current_revision += 1
 
@@ -1957,6 +2524,35 @@ async def mcp_update_screen_html(
         raise HTTPException(status_code=404, detail="Canvas não encontrado")
     validate_mcp_project_access(auth, canvas.project_id)
 
+    # Guard de partials (F5/A3): é uma COMPARAÇÃO DE CORPO, não de presença de
+    # marcador — presença sozinha não recusa (update fora do partial continua
+    # legítimo). Só o corpo de um partial que existe nos DOIS documentos e mudou
+    # é recusado. Partial presente em apenas um dos documentos não conta: o agente
+    # está adicionando/removendo a região, não reescrevendo uma canônica.
+    if payload.protect_component_html and not payload.allow_component_edit:
+        stored_bodies = _partial_bodies(screen.html_content or "")
+        incoming_bodies = _partial_bodies(payload.html_content or "")
+        changed = [
+            name
+            for name, body in stored_bodies.items()
+            if name in incoming_bodies and incoming_bodies[name] != body
+        ]
+        if changed:
+            names = ", ".join(f"'{name}'" for name in changed)
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "detail": (
+                        f"Edição recusada: as ops tocam a região do partial {names}. "
+                        "Use set_component_source ou allow_component_edit=true."
+                    ),
+                    "partials": changed,
+                },
+            )
+
+    if payload.validate_html:
+        _gate_html_write(payload.html_content)
+
     screen.html_content = payload.html_content
     if payload.css_content is not None:
         screen.css_content = payload.css_content
@@ -2002,6 +2598,243 @@ async def mcp_update_screen_html(
         "revision": screen.current_revision,
         "actor": f"mcp:{key_name}",
         "message": "HTML da tela atualizado com sucesso",
+    }
+
+
+@router.post("/mcp/tools/edit_screen_html")
+async def mcp_edit_screen_html(
+    payload: MCPEditScreenHTMLRequest,
+    auth: Dict[str, Any] = Depends(get_mcp_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    """Aplica ops cirúrgicas e transacionais no HTML da tela; ou tudo entra, ou nada muda."""
+    if "screen:write" not in auth["scopes"]:
+        raise HTTPException(
+            status_code=403, detail="Chave MCP sem escopo 'screen:write'"
+        )
+
+    user = auth["user"]
+    screen = await authorize_screen(payload.screen_id, user, "edit", db)
+
+    c_res = await db.execute(select(Canvas).where(Canvas.id == screen.canvas_id))
+    canvas = c_res.scalars().first()
+    if not canvas:
+        raise HTTPException(status_code=404, detail="Canvas não encontrado")
+    validate_mcp_project_access(auth, canvas.project_id)
+
+    html_before = screen.html_content or ""
+    ops = payload.ops or []
+
+    # 1. Guard de partials: os offsets vêm exclusivamente dos `spans` do dry run.
+    if payload.protect_component_html and not payload.allow_component_edit:
+        try:
+            dry = apply_ops(html_before, ops, dry_run=True)
+        except OpError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": exc.code,
+                    "op_index": exc.op_index,
+                    "occurrences": exc.occurrences,
+                    "op": exc.op,
+                },
+            ) from exc
+        partials = _partial_marker_spans(html_before)
+        touched = []
+        for span in dry.spans:
+            start = span.get("start", -1)
+            if start == -1:
+                continue
+            for partial in partials:
+                if partial["start"] <= start < partial["end"] and partial["name"] not in touched:
+                    touched.append(partial["name"])
+        if touched:
+            names = ", ".join(f"'{name}'" for name in touched)
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "detail": (
+                        f"Edição recusada: as ops tocam a região do partial {names}. "
+                        "Use set_component_source ou allow_component_edit=true."
+                    ),
+                    "partials": touched,
+                },
+            )
+
+    # 2. Aplicação real. `html_after` só existe se nenhuma op falhou.
+    try:
+        result = apply_ops(html_before, ops)
+    except OpError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": exc.code,
+                "op_index": exc.op_index,
+                "occurrences": exc.occurrences,
+                "op": exc.op,
+            },
+        ) from exc
+
+    applied_ops = [entry.get("summary") for entry in result.applied]
+    if result.noop or result.html == html_before:
+        return {
+            "status": "noop",
+            "revision": screen.current_revision,
+            "applied_ops": [],
+        }
+
+    html_after = result.html
+    if payload.ensure_mb_ids:
+        html_after, _injected, _renamed = _ensure_unique_mb_ids(html_after)
+    # F6/A4: converte <script> textual em entidade numérica antes do gate e antes
+    # de persistir. Só neste handler — update_screen_html preserva byte-identidade (D1).
+    html_after = normalize_textual_scripts(html_after)
+    if payload.validate_html:
+        _gate_html_write(html_after)
+
+    screen.html_content = html_after
+    screen.current_revision += 1
+    key_name = auth["key"].name
+    aggregated = payload.change_summary or f"{len(applied_ops)} op(s) via MCP Agent"
+    rev = ScreenRevision(
+        screen_id=screen.id,
+        revision_number=screen.current_revision,
+        html_content=screen.html_content,
+        css_content=screen.css_content,
+        js_content=screen.js_content,
+        actor=f"mcp:{key_name}",
+        change_summary=(aggregated or "")[:255],
+    )
+    db.add(rev)
+    await db.commit()
+    await db.refresh(screen)
+
+    # Notifica clientes conectados via WebSocket para atualização em tempo real no editor
+    c_res = await db.execute(select(Canvas).where(Canvas.id == screen.canvas_id))
+    canvas_obj = c_res.scalars().first()
+    if canvas_obj:
+        await broadcaster.broadcast(
+            canvas_obj.project_id,
+            {
+                "type": "screen_updated",
+                "screen_id": screen.id,
+                "origin": f"mcp:{key_name}",
+                "name": screen.name,
+                "current_revision": screen.current_revision,
+                "html_content": screen.html_content,
+                "css_content": screen.css_content,
+                "js_content": screen.js_content,
+            },
+        )
+
+    return {
+        "status": "success",
+        "screen_id": screen.id,
+        "revision": screen.current_revision,
+        "applied_ops": applied_ops,
+        "diff": {
+            "chars_before": len(html_before),
+            "chars_after": len(html_after),
+            "delta": len(html_after) - len(html_before),
+        },
+    }
+
+
+@router.post("/mcp/tools/set_code_snippet")
+async def mcp_set_code_snippet(
+    payload: MCPSetCodeSnippetRequest,
+    auth: Dict[str, Any] = Depends(get_mcp_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    """Grava um snippet de código como TEXTO escapado no elemento do selector (F6/A4)."""
+    if "screen:write" not in auth["scopes"]:
+        raise HTTPException(
+            status_code=403, detail="Chave MCP sem escopo 'screen:write'"
+        )
+
+    user = auth["user"]
+    screen = await authorize_screen(payload.screen_id, user, "edit", db)
+
+    c_res = await db.execute(select(Canvas).where(Canvas.id == screen.canvas_id))
+    canvas = c_res.scalars().first()
+    if not canvas:
+        raise HTTPException(status_code=404, detail="Canvas não encontrado")
+    validate_mcp_project_access(auth, canvas.project_id)
+
+    html = screen.html_content or ""
+    try:
+        # Mesmo matcher de selector das ops de `edit_screen_html` (HTMLParser, sem regex).
+        element = _select(html, payload.selector, -1, "set_code_snippet", None)[0]
+    except OpError as exc:
+        if exc.code == "no_match":
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "selector_not_found", "selector": payload.selector},
+            ) from exc
+        if exc.code == "ambiguous":
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "ambiguous_selector",
+                    "selector": payload.selector,
+                    "occurrences": exc.occurrences,
+                },
+            ) from exc
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "invalid_selector", "selector": payload.selector},
+        ) from exc
+
+    if element.get("void"):
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "void_element", "selector": payload.selector},
+        )
+
+    escaped = escape_for_text(payload.code)
+    start = int(element["inner_start"])
+    end = int(element["inner_end"])
+    screen.html_content = html[:start] + escaped + html[end:]
+
+    screen.current_revision += 1
+    key_name = auth["key"].name
+    rev = ScreenRevision(
+        screen_id=screen.id,
+        revision_number=screen.current_revision,
+        html_content=screen.html_content,
+        css_content=screen.css_content,
+        js_content=screen.js_content,
+        actor=f"mcp:{key_name}",
+        change_summary=(payload.change_summary or "Snippet de código via MCP Agent")[:255],
+    )
+    db.add(rev)
+    await db.commit()
+    await db.refresh(screen)
+
+    # Notifica clientes conectados via WebSocket para atualização em tempo real no editor
+    c_res = await db.execute(select(Canvas).where(Canvas.id == screen.canvas_id))
+    canvas_obj = c_res.scalars().first()
+    if canvas_obj:
+        await broadcaster.broadcast(
+            canvas_obj.project_id,
+            {
+                "type": "screen_updated",
+                "screen_id": screen.id,
+                "origin": f"mcp:{key_name}",
+                "name": screen.name,
+                "current_revision": screen.current_revision,
+                "html_content": screen.html_content,
+                "css_content": screen.css_content,
+                "js_content": screen.js_content,
+            },
+        )
+
+    return {
+        "status": "success",
+        "screen_id": screen.id,
+        "revision": screen.current_revision,
+        "selector": payload.selector,
+        "escaped_length": len(escaped),
     }
 
 
@@ -2353,7 +3186,14 @@ async def mcp_validate_screen_html(
     payload: MCPValidateHTMLRequest,
     auth: Dict[str, Any] = Depends(get_mcp_auth),
 ):
-    """Analisa e valida o código HTML antes de aplicar (detecta tags não fechadas, semântica e IDs)."""
+    """Analisa e valida o código HTML antes de aplicar (detecta tags não fechadas, semântica e IDs).
+
+    A resposta carrega dois veredictos estruturais. `errors`/`warnings` vêm do
+    `ScreenHTMLValidator` legado, que mantém redação e algoritmo antigos por
+    compatibilidade. `structural` (de `check_structure`) é o veredicto autoritativo:
+    traz a posição (linha/coluna/trecho) da tag órfã. Eles podem divergir — quando
+    `errors` apontar algo mas `structural.balanced` for `true`, vale `structural`.
+    """
     validator = ScreenHTMLValidator()
     try:
         validator.feed(payload.html_content)
@@ -2368,6 +3208,8 @@ async def mcp_validate_screen_html(
         "warnings": validator.warnings,
         "elements_with_mb_id": validator.mb_ids,
         "total_tags": validator.total_tags,
+        "duplicate_id_count": len(validator.duplicate_ids),
+        "structural": check_structure(payload.html_content or ""),
     }
 
 
@@ -2438,14 +3280,17 @@ async def mcp_render_screen_screenshot(
     } if tokens_row else {}
 
     try:
+        vp_name, vp_width, vp_height = _resolve_viewport(payload.viewport)
         shot_res = await render_screen_screenshot(
             html_content=screen.html_content or "",
             css_content=screen.css_content or "",
             js_content=screen.js_content or "",
             tokens=tokens,
-            viewport_name=payload.viewport or "desktop",
+            viewport_name=vp_name,
             theme=payload.theme or "light",
             full_page=bool(payload.full_page),
+            custom_width=vp_width,
+            custom_height=vp_height,
         )
     except Exception as e:
         raise HTTPException(
@@ -2523,6 +3368,7 @@ async def mcp_interact_screen_element(
     } if tokens_row else {}
 
     try:
+        vp_name, vp_width, vp_height = _resolve_viewport(payload.viewport)
         interaction_res = await simulate_element_interaction(
             html_content=screen.html_content or "",
             css_content=screen.css_content or "",
@@ -2532,9 +3378,11 @@ async def mcp_interact_screen_element(
             selector=payload.selector,
             action=payload.action or "click",
             input_value=payload.input_value,
-            viewport_name=payload.viewport or "desktop",
+            viewport_name=vp_name,
             theme=payload.theme or "light",
             capture_screenshot=payload.capture_screenshot if payload.capture_screenshot is not None else True,
+            custom_width=vp_width,
+            custom_height=vp_height,
         )
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
@@ -2668,15 +3516,19 @@ async def mcp_render_screen_state(
         "shared": tokens_row.shared_tokens if tokens_row else {},
     } if tokens_row else {}
 
+    vp_name, vp_width, vp_height = _resolve_viewport(payload.viewport)
     state_res = await simulate_sequence_interactions(
         html_content=screen.html_content or "",
         actions=payload.actions,
         css_content=screen.css_content or "",
         js_content=screen.js_content or "",
         tokens=tokens,
-        viewport_name=payload.viewport or "desktop",
+        viewport_name=vp_name,
         theme=payload.theme or "light",
         full_page=payload.full_page or False,
+        custom_width=vp_width,
+        custom_height=vp_height,
+        assertions=payload.assertions,
     )
 
     raw_bytes = state_res.pop("screenshot_bytes", None)
@@ -2706,6 +3558,163 @@ async def mcp_render_screen_state(
     return state_res
 
 
+@router.post("/mcp/tools/render_screen_element")
+async def mcp_render_screen_element(
+    payload: MCPRenderElementRequest,
+    request: Request,
+    auth: Dict[str, Any] = Depends(get_mcp_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    """Renderiza a tela e captura apenas o elemento apontado por seletor CSS, retornando um PNG recortado."""
+    if "project:read" not in auth["scopes"] and "screen:read" not in auth["scopes"]:
+        raise HTTPException(status_code=403, detail="Chave MCP sem escopo de leitura de telas/projetos")
+
+    user = auth["user"]
+    screen = await authorize_screen(payload.screen_id, user, "read", db)
+
+    canvas_res = await db.execute(select(Canvas).where(Canvas.id == screen.canvas_id))
+    canvas = canvas_res.scalars().first()
+    if not canvas:
+        raise HTTPException(status_code=404, detail="Canvas não encontrado")
+    validate_mcp_project_access(auth, canvas.project_id)
+
+    tok_res = await db.execute(select(DesignTokens).where(DesignTokens.project_id == canvas.project_id))
+    tokens_row = tok_res.scalars().first()
+    tokens = {
+        "light": tokens_row.light_tokens if tokens_row else {},
+        "dark": tokens_row.dark_tokens if tokens_row else {},
+        "shared": tokens_row.shared_tokens if tokens_row else {},
+    } if tokens_row else {}
+
+    viewport_name, custom_width, custom_height = _resolve_viewport(payload.viewport)
+    if payload.custom_width is not None:
+        custom_width = payload.custom_width
+    if payload.custom_height is not None:
+        custom_height = payload.custom_height
+
+    element_res = await render_screen_element(
+        html_content=screen.html_content or "",
+        selector=payload.selector,
+        css_content=screen.css_content or "",
+        js_content=screen.js_content or "",
+        tokens=tokens,
+        viewport_name=viewport_name,
+        theme=payload.theme or "light",
+        padding=payload.padding or 0,
+        custom_width=custom_width,
+        custom_height=custom_height,
+    )
+
+    # Seletor ausente/invisível é resposta legítima: devolve o erro com HTTP 200, sem persistir asset.
+    if element_res.get("status") == "error":
+        element_res["screen_id"] = screen.id
+        element_res["screen_name"] = screen.name
+        return element_res
+
+    raw_bytes = element_res.pop("screenshot_bytes", None)
+    element_res.pop("png_bytes", None)
+    asset_url = None
+    if raw_bytes:
+        try:
+            fn = save_asset(canvas.project_id, raw_bytes, "image/png")
+            clean_selector = re.sub(r"[^a-zA-Z0-9_\-]", "_", payload.selector or "element")
+            asset_obj = Asset(
+                project_id=canvas.project_id,
+                filename=fn,
+                original_name=f"element_{clean_selector}.png",
+                content_type="image/png",
+                size_bytes=len(raw_bytes),
+            )
+            db.add(asset_obj)
+            await db.commit()
+            await db.refresh(asset_obj)
+            sig = generate_asset_signature(asset_obj.id)
+            asset_url = build_public_url(request, f"/api/assets/{asset_obj.id}?sig={sig}")
+        except Exception as asset_err:
+            logger.warning(f"Falha ao persistir asset do elemento: {asset_err}")
+
+    element_res["screen_id"] = screen.id
+    element_res["screen_name"] = screen.name
+    element_res["screenshot_url"] = asset_url
+    return element_res
+
+
+@router.post("/mcp/tools/scroll_to")
+async def mcp_scroll_to(
+    payload: MCPScrollToRequest,
+    request: Request,
+    auth: Dict[str, Any] = Depends(get_mcp_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    """Rola a página até o alvo (sem interagir) e captura um PNG da viewport com o elemento em contexto."""
+    if "project:read" not in auth["scopes"] and "screen:read" not in auth["scopes"]:
+        raise HTTPException(status_code=403, detail="Chave MCP sem escopo de leitura de telas/projetos")
+
+    user = auth["user"]
+    screen = await authorize_screen(payload.screen_id, user, "read", db)
+
+    canvas_res = await db.execute(select(Canvas).where(Canvas.id == screen.canvas_id))
+    canvas = canvas_res.scalars().first()
+    if not canvas:
+        raise HTTPException(status_code=404, detail="Canvas não encontrado")
+    validate_mcp_project_access(auth, canvas.project_id)
+
+    tok_res = await db.execute(select(DesignTokens).where(DesignTokens.project_id == canvas.project_id))
+    tokens_row = tok_res.scalars().first()
+    tokens = {
+        "light": tokens_row.light_tokens if tokens_row else {},
+        "dark": tokens_row.dark_tokens if tokens_row else {},
+        "shared": tokens_row.shared_tokens if tokens_row else {},
+    } if tokens_row else {}
+
+    viewport_name, custom_width, custom_height = _resolve_viewport(payload.viewport)
+
+    scroll_res = await scroll_screen_to(
+        html_content=screen.html_content or "",
+        selector=payload.selector,
+        element_mb_id=payload.element_mb_id,
+        css_content=screen.css_content or "",
+        js_content=screen.js_content or "",
+        tokens=tokens,
+        viewport_name=viewport_name,
+        theme=payload.theme or "light",
+        behavior=payload.behavior or "auto",
+        custom_width=custom_width,
+        custom_height=custom_height,
+    )
+
+    # Sem alvo/seletor inexistente é resposta legítima: devolve o erro com HTTP 200, sem persistir asset.
+    if scroll_res.get("status") == "error":
+        scroll_res.pop("screenshot_bytes", None)
+        return scroll_res
+
+    raw_bytes = scroll_res.pop("screenshot_bytes", None)
+    asset_url = None
+    if raw_bytes:
+        try:
+            fn = save_asset(canvas.project_id, raw_bytes, "image/png")
+            clean_target = re.sub(r"[^a-zA-Z0-9_\-]", "_", payload.selector or payload.element_mb_id or "scroll")
+            asset_obj = Asset(
+                project_id=canvas.project_id,
+                filename=fn,
+                original_name=f"scroll_{clean_target}.png",
+                content_type="image/png",
+                size_bytes=len(raw_bytes),
+            )
+            db.add(asset_obj)
+            await db.commit()
+            await db.refresh(asset_obj)
+            sig = generate_asset_signature(asset_obj.id)
+            asset_url = build_public_url(request, f"/api/assets/{asset_obj.id}?sig={sig}")
+        except Exception as asset_err:
+            logger.warning(f"Falha ao persistir asset da rolagem: {asset_err}")
+
+    scroll_res["screen_id"] = screen.id
+    scroll_res["screen_name"] = screen.name
+    scroll_res["screenshot_url"] = asset_url
+    return scroll_res
+
+
 @router.post("/mcp/tools/diagnose_screen")
 async def mcp_diagnose_screen(
     payload: MCPDiagnoseScreenRequest,
@@ -2733,18 +3742,80 @@ async def mcp_diagnose_screen(
         "shared": tokens_row.shared_tokens if tokens_row else {},
     } if tokens_row else {}
 
+    # O objeto `{"width", "height"}` é repassado ao renderer; o preset continua
+    # sendo o valor exibido em `viewport` (string) e o tamanho real vai em `viewport_size`.
+    vp_name, vp_width, vp_height = _resolve_viewport(payload.viewport)
     diag = await diagnose_screen_structure(
         html_content=screen.html_content or "",
         css_content=screen.css_content or "",
         js_content=screen.js_content or "",
         tokens=tokens,
-        viewport_name=payload.viewport or "desktop",
+        viewport_name=vp_name,
         theme=payload.theme or "light",
+        trigger_handlers=payload.trigger_handlers if payload.trigger_handlers is not None else True,
+        filter_by_level=payload.filter_by_level,
+        custom_width=vp_width,
+        custom_height=vp_height,
     )
     diag["screen_id"] = screen.id
     diag["screen_name"] = screen.name
     diag["current_revision"] = screen.current_revision
     return diag
+
+
+@router.post("/mcp/tools/eval_in_page")
+async def mcp_eval_in_page(
+    payload: MCPEvalInPageRequest,
+    auth: Dict[str, Any] = Depends(get_mcp_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    """Avalia uma expressão JS no contexto real da tela (somente leitura para a tela; sem sandbox de rede)."""
+    if "project:read" not in auth["scopes"] and "screen:read" not in auth["scopes"]:
+        raise HTTPException(status_code=403, detail="Chave MCP sem escopo de leitura de telas/projetos")
+
+    user = auth["user"]
+    screen = await authorize_screen(payload.screen_id, user, "read", db)
+
+    canvas_res = await db.execute(select(Canvas).where(Canvas.id == screen.canvas_id))
+    canvas = canvas_res.scalars().first()
+    if not canvas:
+        raise HTTPException(status_code=404, detail="Canvas não encontrado")
+    validate_mcp_project_access(auth, canvas.project_id)
+
+    tok_res = await db.execute(select(DesignTokens).where(DesignTokens.project_id == canvas.project_id))
+    tokens_row = tok_res.scalars().first()
+    tokens = {
+        "light": tokens_row.light_tokens if tokens_row else {},
+        "dark": tokens_row.dark_tokens if tokens_row else {},
+        "shared": tokens_row.shared_tokens if tokens_row else {},
+    } if tokens_row else {}
+
+    viewport_name = "desktop"
+    custom_width = None
+    custom_height = None
+    if isinstance(payload.viewport, dict):
+        custom_width = payload.viewport.get("width")
+        custom_height = payload.viewport.get("height")
+    elif isinstance(payload.viewport, str) and payload.viewport:
+        viewport_name = payload.viewport
+
+    eval_res = await eval_in_page(
+        html_content=screen.html_content or "",
+        expression=payload.expression,
+        css_content=screen.css_content or "",
+        js_content=screen.js_content or "",
+        tokens=tokens,
+        viewport_name=viewport_name,
+        theme=payload.theme or "light",
+        custom_width=custom_width,
+        custom_height=custom_height,
+        await_promise=True if payload.await_promise is None else payload.await_promise,
+        timeout_ms=payload.timeout_ms or 5000,
+    )
+    eval_res["screen_id"] = screen.id
+    eval_res["screen_name"] = screen.name
+    eval_res["current_revision"] = screen.current_revision
+    return eval_res
 
 
 @router.post("/mcp/tools/validate_screen")
@@ -2774,7 +3845,85 @@ async def mcp_validate_screen(
     audit["screen_id"] = screen.id
     audit["screen_name"] = screen.name
     audit["current_revision"] = screen.current_revision
+    await _append_component_out_of_sync_checks(
+        audit=audit,
+        db=db,
+        project_id=canvas.project_id,
+        screen_id=screen.id,
+        html=screen.html_content or "",
+    )
     return audit
+
+
+def _normalize_component_html(html: Optional[str]) -> str:
+    """Colapsa toda sequência de espaçamento em uma única espaço e remove as pontas."""
+    return re.sub(r"\s+", " ", html or "").strip()
+
+
+async def _append_component_out_of_sync_checks(
+    audit: Dict[str, Any],
+    db: AsyncSession,
+    project_id: str,
+    screen_id: str,
+    html: str,
+) -> None:
+    """Anexa a regra `component_out_of_sync` ao audit do `validate_screen` (UM dict por regra).
+
+    Todos os checks do audit são dicts indexáveis pelos consumidores (`checks["x"]["status"]`),
+    então a regra é um único dict sob `checks["component_out_of_sync"]`, com os componentes desta
+    tela aninhados em `components`. Vive no HANDLER e não em `audit_screen_rules`: essa função é
+    pura, recebe só strings e não pode ganhar acesso ao banco. As linhas do projeto são carregadas
+    UMA única vez; para cada componente com spans nesta tela, cada span é comparado com a fonte
+    canônica normalizada (espaçamento colapsado, marcadores já excluídos por `_component_spans`).
+    Deriva é consultiva: `overall_status` nunca vira `fail` por causa dela — apenas `pass` é
+    promovido a `warn`. Componentes sem span na tela não geram entrada: não há o que comparar.
+    """
+    result = await db.execute(
+        select(ProjectComponent).where(ProjectComponent.project_id == project_id)
+    )
+    components = list(result.scalars().all())
+
+    components_detail: List[Dict[str, Any]] = []
+    for component in components:
+        spans = _component_spans(html, component.component_id)
+        if not spans:
+            continue
+        canonical = _normalize_component_html(component.source_html)
+        differing = sum(
+            1 for span in spans if _normalize_component_html(span["body"]) != canonical
+        )
+        components_detail.append(
+            {
+                "component_id": component.component_id,
+                "screen_id": screen_id,
+                "source_updated_at": (
+                    component.updated_at.isoformat() if component.updated_at else None
+                ),
+                "status": "fail" if differing else "pass",
+                "span_count": len(spans),
+                "differing_spans": differing,
+            }
+        )
+
+    if not components_detail:
+        return
+    failed = [item for item in components_detail if item["status"] == "fail"]
+    if failed:
+        message = (
+            f"{len(failed)} componente{'s' if len(failed) > 1 else ''} "
+            "fora de sincronia com a fonte canônica"
+        )
+    else:
+        message = "Componentes sincronizados com a fonte canônica"
+    audit["checks"]["component_out_of_sync"] = {
+        "rule": "component_out_of_sync",
+        "status": "fail" if failed else "pass",
+        "severity": "warn",
+        "message": message,
+        "components": components_detail,
+    }
+    if failed and audit.get("overall_status") == "pass":
+        audit["overall_status"] = "warn"
 
 
 @router.post("/mcp/tools/import_project_zip")
@@ -3431,6 +4580,319 @@ def _extract_components_from_project_screens(
     return sorted_list
 
 
+# ============================================================================
+# Fonte canônica de componentes/parciais (project_components)
+# ============================================================================
+
+_PRESET_PARTIAL_ID_RE = re.compile(
+    r"<!--\s*(?:PARTIAL|COMPONENT):([a-zA-Z0-9_\-]+)\s*-->", re.IGNORECASE
+)
+
+
+def _component_span_pattern(component_id: str) -> "re.Pattern[str]":
+    """Padrão de localização de UM componente, com o id escapado e SEM backreference.
+
+    Diferente do `partial_re` genérico de `_extract_components_from_project_screens`, este padrão isola
+    um componente mesmo quando ele está aninhado dentro de outro: em
+    `<!-- PARTIAL:outer -->X<!-- PARTIAL:inner -->Y<!-- /PARTIAL:inner -->Z<!-- /PARTIAL:outer -->`
+    o genérico casa apenas `outer` (corpo não-guloso + `\\1`) e devolve ZERO spans para `inner`,
+    enquanto este devolve 1 span para cada id, com o corpo correto.
+    """
+    cid = re.escape(component_id)
+    return re.compile(
+        r"<!--\s*(?:PARTIAL|COMPONENT):" + cid + r"\s*-->(.*?)<!--\s*/(?:PARTIAL|COMPONENT):" + cid + r"\s*-->",
+        re.IGNORECASE | re.DOTALL,
+    )
+
+
+def _component_spans(html: str, component_id: str) -> List[Dict[str, Any]]:
+    """Lista os spans completos do componente: `{start, end, body, marker}` (marker é PARTIAL ou COMPONENT)."""
+    spans: List[Dict[str, Any]] = []
+    source = html or ""
+    for match in _component_span_pattern(component_id).finditer(source):
+        is_component_word = re.match(r"<!--\s*COMPONENT:", match.group(0), re.IGNORECASE) is not None
+        spans.append(
+            {
+                "start": match.start(),
+                "end": match.end(),
+                "body": match.group(1),
+                "marker": "COMPONENT" if is_component_word else "PARTIAL",
+            }
+        )
+    return spans
+
+
+def _has_orphan_component_marker(html: str, component_id: str) -> bool:
+    """Verdadeiro quando existe marcador de abertura do componente sem o fechamento correspondente."""
+    cid = re.escape(component_id)
+    open_re = re.compile(r"<!--\s*(?:PARTIAL|COMPONENT):" + cid + r"\s*-->", re.IGNORECASE)
+    close_re = re.compile(r"<!--\s*/(?:PARTIAL|COMPONENT):" + cid + r"\s*-->", re.IGNORECASE)
+    source = html or ""
+    return len(open_re.findall(source)) > len(close_re.findall(source))
+
+
+def _rewrite_component_spans(html: str, component_id: str, source_html: str) -> Dict[str, Any]:
+    """Substitui o corpo de cada ocorrência do componente, da ÚLTIMA para a primeira (offsets válidos).
+
+    Preserva a palavra do marcador original (PARTIAL ou COMPONENT). Retorna
+    `{html, spans}`; `spans == 0` significa que a tela não consome o componente.
+    """
+    source = html or ""
+    spans = _component_spans(source, component_id)
+    if not spans:
+        return {"html": source, "spans": 0}
+    result = source
+    for span in reversed(spans):
+        marker = span["marker"]
+        wrapped = f"<!-- {marker}:{component_id} -->{source_html}<!-- /{marker}:{component_id} -->"
+        result = result[: span["start"]] + wrapped + result[span["end"] :]
+    return {"html": result, "spans": len(spans)}
+
+
+async def _project_screens(db: AsyncSession, project_id: str) -> List[Screen]:
+    """Telas do projeto (via canvas), em ordem estável — nunca telas de outros projetos."""
+    result = await db.execute(
+        select(Screen)
+        .join(Canvas, Canvas.id == Screen.canvas_id)
+        .where(Canvas.project_id == project_id)
+        .order_by(Canvas.sort_order.asc(), Screen.created_at.asc())
+    )
+    return list(result.scalars().all())
+
+
+async def _seed_project_components(db: AsyncSession, project_id: str) -> int:
+    """Semeia `project_components` na primeira leitura de um projeto que ainda não tem linhas.
+
+    Só presets cujo `marker_syntax` é um marcador `<!-- PARTIAL:x -->` (ou `COMPONENT:x`) são semeados,
+    porque apenas eles podem ser localizados — e portanto propagados — por `set_component_source`.
+    O `component_id` gravado é o id do MARCADOR (ex: `card-surface`, `modal-dialog`, `sidebar`), não o id
+    do preset (`mb-card-surface`): a propagação localiza o componente pelo marcador, então usar o id do
+    preset deixaria a linha impossível de casar. O `name` continua sendo o nome legível do preset.
+
+    Presets deliberadamente IGNORADOS (marker_syntax não é um marcador de partial — o fan-out nunca
+    casaria e `used_by_screens` seria sempre vazio):
+      - `mb-btn-primary`  -> data-mb-component="button"
+      - `mb-input-field`  -> data-mb-component="input-field"
+      - `mb-status-badge` -> data-mb-component="badge"
+    """
+    existing = await db.execute(
+        select(ProjectComponent.id).where(ProjectComponent.project_id == project_id).limit(1)
+    )
+    if existing.scalars().first():
+        return 0
+
+    created = 0
+    for preset in DEFAULT_DESIGN_SYSTEM_COMPONENTS:
+        marker_match = _PRESET_PARTIAL_ID_RE.search(str(preset.get("marker_syntax") or ""))
+        if not marker_match:
+            continue
+        seeded_id = marker_match.group(1)
+        base_html = str(preset.get("base_html") or "")
+        # A fonte canônica é o CORPO do partial; os marcadores são adicionados pela propagação.
+        base_html = _component_span_pattern(seeded_id).sub(lambda m: m.group(1), base_html)
+        db.add(
+            ProjectComponent(
+                project_id=project_id,
+                component_id=seeded_id,
+                name=str(preset.get("name") or seeded_id),
+                source_html=base_html,
+                category=str(preset.get("category") or "partial"),
+                is_preset=True,
+            )
+        )
+        created += 1
+    if created:
+        await db.commit()
+    return created
+
+
+@router.post("/mcp/tools/get_component_source")
+async def mcp_get_component_source(
+    payload: MCPGetComponentSourceRequest,
+    auth: Dict[str, Any] = Depends(get_mcp_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    """Lê a fonte canônica (HTML) de um componente/partial e as telas do projeto que o consomem."""
+    if "project:read" not in auth["scopes"] and "screen:read" not in auth["scopes"]:
+        raise HTTPException(
+            status_code=403, detail="Chave MCP sem escopo de leitura de projeto/componentes"
+        )
+
+    proj_id = get_effective_mcp_project_id(auth, payload.project_id)
+    validate_mcp_project_access(auth, proj_id)
+    if not proj_id:
+        raise HTTPException(
+            status_code=400,
+            detail="project_id é obrigatório (a chave MCP não está vinculada a um único projeto)",
+        )
+
+    user = auth["user"]
+    await authorize_project(proj_id, user, "read", db)
+
+    c_res = await db.execute(
+        select(ProjectComponent).where(
+            ProjectComponent.project_id == proj_id,
+            ProjectComponent.component_id == payload.component_id,
+        )
+    )
+    component = c_res.scalars().first()
+    if not component:
+        raise HTTPException(status_code=404, detail="Componente não encontrado")
+
+    used_by_screens = [
+        {"screen_id": screen.id, "name": screen.name}
+        for screen in await _project_screens(db, proj_id)
+        if _component_spans(screen.html_content, payload.component_id)
+    ]
+
+    return {
+        "component_id": component.component_id,
+        "name": component.name,
+        "source_html": component.source_html,
+        "category": component.category,
+        "is_preset": component.is_preset,
+        "updated_at": component.updated_at.isoformat() if component.updated_at else None,
+        "used_by_screens": used_by_screens,
+    }
+
+
+@router.post("/mcp/tools/set_component_source")
+async def mcp_set_component_source(
+    payload: MCPSetComponentSourceRequest,
+    auth: Dict[str, Any] = Depends(get_mcp_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    """Define a fonte canônica do componente e propaga para todas as telas consumidoras (tudo-ou-nada)."""
+    if "screen:write" not in auth["scopes"]:
+        raise HTTPException(
+            status_code=403, detail="Chave MCP sem escopo 'screen:write'"
+        )
+
+    proj_id = get_effective_mcp_project_id(auth, payload.project_id)
+    validate_mcp_project_access(auth, proj_id)
+    if not proj_id:
+        raise HTTPException(
+            status_code=400,
+            detail="project_id é obrigatório (a chave MCP não está vinculada a um único projeto)",
+        )
+
+    user = auth["user"]
+    await authorize_project(proj_id, user, "edit", db)
+    key_name = auth["key"].name
+
+    c_res = await db.execute(
+        select(ProjectComponent).where(
+            ProjectComponent.project_id == proj_id,
+            ProjectComponent.component_id == payload.component_id,
+        )
+    )
+    component = c_res.scalars().first()
+    if component:
+        component.source_html = payload.source_html
+        component.updated_at = utcnow()
+    else:
+        component = ProjectComponent(
+            project_id=proj_id,
+            component_id=payload.component_id,
+            name=payload.component_id,
+            source_html=payload.source_html,
+            category="partial",
+            is_preset=False,
+        )
+        db.add(component)
+
+    updated_screens: List[Dict[str, Any]] = []
+    mutated_screens: List[Screen] = []
+    failed_screens: List[Dict[str, Any]] = []
+
+    if payload.propagate:
+        summary = (payload.change_summary or "Componente atualizado via MCP")[:255]
+        for screen in await _project_screens(db, proj_id):
+            html_before = screen.html_content or ""
+            # Marcador de abertura sem fechamento: a tela não é reescrevível de forma inequívoca.
+            if _has_orphan_component_marker(html_before, payload.component_id):
+                failed_screens.append(
+                    {
+                        "screen_id": screen.id,
+                        "name": screen.name,
+                        "reason": "marcador do componente sem fechamento correspondente",
+                    }
+                )
+                continue
+            rewrite = _rewrite_component_spans(html_before, payload.component_id, payload.source_html)
+            if not rewrite["spans"]:
+                continue
+            if rewrite["html"] == html_before:
+                # Fonte idêntica: nada muda, não gera revisão espúria.
+                continue
+
+            screen.html_content = rewrite["html"]
+            screen.current_revision += 1
+            db.add(
+                ScreenRevision(
+                    screen_id=screen.id,
+                    revision_number=screen.current_revision,
+                    html_content=screen.html_content,
+                    css_content=screen.css_content,
+                    js_content=screen.js_content,
+                    actor=f"mcp:{key_name}",
+                    change_summary=summary,
+                )
+            )
+            mutated_screens.append(screen)
+            updated_screens.append(
+                {
+                    "screen_id": screen.id,
+                    "name": screen.name,
+                    "revision": screen.current_revision,
+                }
+            )
+
+    if failed_screens:
+        # Nada é gravado: desfaz as mutações pendentes E limpa o estado sujo dos objetos ORM
+        # (o rollback sozinho não devolve `html_content`/`current_revision` na memória).
+        await db.rollback()
+        for screen in mutated_screens:
+            await db.refresh(screen)
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "detail": (
+                    "Propagação abortada: nenhuma tela foi alterada porque o marcador do componente "
+                    "está malformado em pelo menos uma tela."
+                ),
+                "failed_screens": failed_screens,
+                "updated_screens": [],
+            },
+        )
+
+    await db.commit()
+    if mutated_screens:
+        for screen in mutated_screens:
+            await db.refresh(screen)
+        for screen in mutated_screens:
+            await broadcaster.broadcast(
+                proj_id,
+                {
+                    "type": "screen_updated",
+                    "screen_id": screen.id,
+                    "origin": f"mcp:{key_name}",
+                    "name": screen.name,
+                    "current_revision": screen.current_revision,
+                    "html_content": screen.html_content,
+                    "css_content": screen.css_content,
+                    "js_content": screen.js_content,
+                },
+            )
+
+    return {
+        "status": "success",
+        "component_id": payload.component_id,
+        "updated_screens": updated_screens,
+        "total": len(updated_screens),
+    }
+
+
 @router.post("/mcp/tools/get_component_library")
 @router.post("/mcp/tools/list_components")
 async def mcp_get_component_library(
@@ -3456,6 +4918,9 @@ async def mcp_get_component_library(
         validate_mcp_project_access(auth, proj_id)
         project = await authorize_project(proj_id, user, "read", db)
         project_name = project.name
+
+        # Primeira leitura do projeto: popula a fonte canônica a partir dos presets de partial.
+        await _seed_project_components(db, proj_id)
 
         t_res = await db.execute(
             select(DesignTokens).where(DesignTokens.project_id == proj_id)
@@ -4340,7 +5805,11 @@ async def mcp_jsonrpc_endpoint(
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "mockbird-mcp-server", "version": "2.0.0"},
+                "serverInfo": {
+                    "name": "mockbird-mcp-server",
+                    "version": "2.0.0",
+                    "instructions": MCP_SERVER_INSTRUCTIONS,
+                },
             },
         }
 
@@ -4372,6 +5841,10 @@ async def mcp_jsonrpc_endpoint(
                 req_obj = MCPGetScreenRequest(**arguments)
                 res = await mcp_get_screen(req_obj, auth, db)
 
+            elif tool_name == "grep_screen":
+                req_obj = MCPGrepScreenRequest(**arguments)
+                res = await mcp_grep_screen(req_obj, auth, db)
+
             elif tool_name == "create_screen":
                 req_obj = MCPCreateScreenRequest(**arguments)
                 res = await mcp_create_screen(req_obj, auth, db)
@@ -4391,6 +5864,14 @@ async def mcp_jsonrpc_endpoint(
             elif tool_name == "update_screen_html":
                 req_obj = MCPUpdateScreenHTMLRequest(**arguments)
                 res = await mcp_update_screen_html(req_obj, auth, db)
+
+            elif tool_name == "edit_screen_html":
+                req_obj = MCPEditScreenHTMLRequest(**arguments)
+                res = await mcp_edit_screen_html(req_obj, auth, db)
+
+            elif tool_name == "set_code_snippet":
+                req_obj = MCPSetCodeSnippetRequest(**arguments)
+                res = await mcp_set_code_snippet(req_obj, auth, db)
 
             elif tool_name == "batch_update_screens":
                 req_obj = MCPBatchUpdateScreensRequest(**arguments)
@@ -4478,9 +5959,46 @@ async def mcp_jsonrpc_endpoint(
                     "result": {"content": content},
                 }
 
+            elif tool_name == "render_screen_element":
+                req_obj = MCPRenderElementRequest(**arguments)
+                res = await mcp_render_screen_element(req_obj, request, auth, db)
+                img_b64 = res.pop("image_base64", None)
+                res.pop("screenshot_bytes", None)
+                res.pop("png_bytes", None)
+                res.pop("image_data_uri", None)
+                res_text = json.dumps(res, ensure_ascii=False, indent=2, default=str)
+                content = [{"type": "text", "text": res_text}]
+                if img_b64:
+                    content.append({"type": "image", "data": img_b64, "mimeType": "image/png"})
+                return {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {"content": content},
+                }
+
+            elif tool_name == "scroll_to":
+                req_obj = MCPScrollToRequest(**arguments)
+                res = await mcp_scroll_to(req_obj, request, auth, db)
+                img_b64 = res.pop("image_base64", None)
+                res.pop("screenshot_bytes", None)
+                res.pop("image_data_uri", None)
+                res_text = json.dumps(res, ensure_ascii=False, indent=2, default=str)
+                content = [{"type": "text", "text": res_text}]
+                if img_b64:
+                    content.append({"type": "image", "data": img_b64, "mimeType": "image/png"})
+                return {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {"content": content},
+                }
+
             elif tool_name == "diagnose_screen":
                 req_obj = MCPDiagnoseScreenRequest(**arguments)
                 res = await mcp_diagnose_screen(req_obj, auth, db)
+
+            elif tool_name == "eval_in_page":
+                req_obj = MCPEvalInPageRequest(**arguments)
+                res = await mcp_eval_in_page(req_obj, auth, db)
 
             elif tool_name == "validate_screen":
                 req_obj = MCPValidateScreenRequest(**arguments)
@@ -4502,6 +6020,14 @@ async def mcp_jsonrpc_endpoint(
             elif tool_name in ("get_component_library", "list_components"):
                 req_obj = MCPGetComponentLibraryRequest(**arguments)
                 res = await mcp_get_component_library(req_obj, auth, db)
+
+            elif tool_name == "get_component_source":
+                req_obj = MCPGetComponentSourceRequest(**arguments)
+                res = await mcp_get_component_source(req_obj, auth, db)
+
+            elif tool_name == "set_component_source":
+                req_obj = MCPSetComponentSourceRequest(**arguments)
+                res = await mcp_set_component_source(req_obj, auth, db)
 
             elif tool_name == "compare_screens":
                 req_obj = MCPCompareScreensRequest(**arguments)
