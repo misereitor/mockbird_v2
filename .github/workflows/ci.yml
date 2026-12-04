@@ -23,6 +23,8 @@ jobs:
           cache-dependency-path: backend/requirements-dev.txt
       - name: Instalar dependências
         run: pip install -r requirements-dev.txt
+      - name: Instalar Chromium do Playwright
+        run: playwright install --with-deps chromium
       - name: Lint (ruff)
         run: ruff check app tests
       - name: Testes unitários
@@ -94,6 +96,7 @@ jobs:
           ENVIRONMENT: test
         run: |
           pip install -r requirements-dev.txt
+          playwright install --with-deps chromium
           pytest -q
 
       - name: E2E de navegador
