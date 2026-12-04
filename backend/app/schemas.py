@@ -190,6 +190,7 @@ class ScreenUpdate(BaseModel):
     css_content: Optional[str] = None
     js_content: Optional[str] = None
     transition: Optional[str] = None
+    change_summary: Optional[str] = None
 
 
 class BatchScreenUpdateItem(BaseModel):
@@ -200,7 +201,7 @@ class BatchScreenUpdateItem(BaseModel):
     css_content: Optional[str] = None
     js_content: Optional[str] = None
     viewport: Optional[str] = None
-    change_summary: Optional[str] = "Atualização em lote"
+    change_summary: Optional[str] = None
 
 
 class BatchScreensUpdateRequest(BaseModel):

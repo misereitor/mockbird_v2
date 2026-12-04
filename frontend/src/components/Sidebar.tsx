@@ -11,6 +11,7 @@ import {
   Plus,
 } from 'lucide-react';
 import { openPresentation } from '../lib/presentation';
+import { MockbirdMark } from './MockbirdMark';
 
 type View = 'dashboard' | 'editor' | 'team' | 'settings' | 'presentation';
 
@@ -62,7 +63,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       {/* Marca */}
       <div className={`h-12 flex items-center ${collapsed ? 'justify-center' : 'justify-between px-3.5'} border-b border-mockbird-border`}>
         <button onClick={() => onNavigate('dashboard')} className="flex items-center gap-2.5" aria-label="Ir para projetos">
-          <div className="w-6 h-6 rounded-md bg-mockbird-blue flex items-center justify-center text-white font-bold text-[13px]">M</div>
+          <MockbirdMark className="w-6 h-6 rounded-md shrink-0" />
           {!collapsed && <span className="font-semibold text-sm tracking-tight text-white">Mockbird</span>}
         </button>
         {!collapsed && (

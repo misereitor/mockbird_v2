@@ -264,11 +264,24 @@ export const CanvasEditor = forwardRef<CanvasEditorHandle, CanvasEditorProps>(({
     syncComments();
   }, [syncComments, docVersion]);
 
+  // Reenvia tema/tokens sempre que o iframe é reconstruído (troca de tela):
+  // o documento é montado com o tema inicial (refs), então sem este reenvio o
+  // tema escolhido voltaria ao padrão a cada mudança de tela.
+  const syncTheme = useCallback(() => {
+    iframeRef.current?.contentWindow?.postMessage({
+      type: 'MOCKBIRD_SET_THEME',
+      theme,
+      tokens,
+    }, '*');
+  }, [theme, tokens]);
+
   const handleIframeLoad = useCallback(() => {
     syncMode();
     syncComments();
+    syncTheme();
     setTimeout(syncComments, 350);
-  }, [syncMode, syncComments]);
+    setTimeout(syncTheme, 350);
+  }, [syncMode, syncComments, syncTheme]);
 
   // Fit: ajusta o frame à área disponível centralizado
   const fitToScreen = useCallback(() => {
@@ -379,23 +392,21 @@ export const CanvasEditor = forwardRef<CanvasEditorHandle, CanvasEditorProps>(({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [canvasWidth, canvasHeight]);
 
-  // Script injetado no iframe: monta o documento do canvas com o runtime de seleção/edição embutido
+  // Script injetado no iframe: monta o documento do canvas com o runtime de seleção/edição embutido.
+  // Refs são atualizadas a cada render para que a reconstrução do documento
+  // (troca de tela) já nasça com o tema/tokens atuais, não com os do primeiro mount.
   const initialThemeRef = useRef(theme);
   const initialTokensRef = useRef(tokens);
+  initialThemeRef.current = theme;
+  initialTokensRef.current = tokens;
   const builtHtmlDoc = useMemo(
     () => buildCanvasDoc(docHtml, initialTokensRef.current, initialThemeRef.current, cssContent, jsContent),
     [docHtml, docVersion, cssContent, jsContent]
   );
 
   useEffect(() => {
-    if (iframeRef.current?.contentWindow) {
-      iframeRef.current.contentWindow.postMessage({
-        type: 'MOCKBIRD_SET_THEME',
-        theme,
-        tokens,
-      }, '*');
-    }
-  }, [theme, tokens]);
+    syncTheme();
+  }, [syncTheme]);
 
   // Mensagens do iframe
   useEffect(() => {
@@ -995,9 +1006,14 @@ export const CanvasEditor = forwardRef<CanvasEditorHandle, CanvasEditorProps>(({
         <div
           data-testid="canvas-transform"
           style={{
-            transform: `translate(${pan.x}px, ${pan.y}px) scale(${scale})`,
-            transformOrigin: 'center center',
-            transition: 'none',
+            // `zoom` em vez de `transform: scale()`: o Chrome/Edge posiciona o
+            // popup nativo de <select> na origem errada quando um iframe
+            // sandboxed (origem opaca) tem um ancestral com transform de
+            // escala — os options abriam longe do campo. Com zoom o popup
+            // continua alinhado. `translate` compensa o pan (zoom multiplica
+            // o deslocamento, por isso dividimos pela escala).
+            zoom: scale,
+            translate: `${pan.x / scale}px ${pan.y / scale}px`,
           }}
           className="shadow-2xl rounded-xl"
         >

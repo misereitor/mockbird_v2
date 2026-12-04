@@ -689,9 +689,12 @@ export const PresentationPage: React.FC<PresentationPageProps> = ({ source, onBa
           />
         ) : (
           <div
-            className="transition-all duration-200 ease-out origin-center flex flex-col items-center justify-center"
+            className="transition-all duration-200 ease-out flex flex-col items-center justify-center"
             style={{
-              transform: `scale(${currentScale})`,
+              // `zoom` em vez de `transform: scale()`: com transform de escala
+              // o Chrome/Edge posiciona o popup nativo de <select> dentro do
+              // iframe sandboxed na origem errada (options longe do campo).
+              zoom: currentScale,
             }}
           >
             {/* Viewport Limpo (sem carcaça de telefone, tablet ou navegador) */}

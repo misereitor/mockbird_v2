@@ -156,7 +156,20 @@ export const EditorPage: React.FC<EditorPageProps> = ({
   const [currentScreenIndex, setCurrentScreenIndex] = useState(0);
   const [activeTab, setActiveTab] = useState<ActiveEditorTab | null>('ai'); // Aberto na IA por padrão
   const [viewport, setViewport] = useState<'desktop' | 'tablet' | 'mobile'>('desktop');
-  const [tokenTheme, setTokenTheme] = useState<'light' | 'dark'>('dark');
+  const [tokenTheme, setTokenTheme] = useState<'light' | 'dark'>(() => {
+    try {
+      const saved = localStorage.getItem(`mockbird_theme_${project.id}`);
+      if (saved === 'light' || saved === 'dark') return saved;
+    } catch { /* sem localStorage */ }
+    return 'dark';
+  });
+
+  // Persiste a escolha de tema do canvas por projeto.
+  useEffect(() => {
+    try {
+      localStorage.setItem(`mockbird_theme_${project.id}`, tokenTheme);
+    } catch { /* sem localStorage */ }
+  }, [tokenTheme, project.id]);
   const [allTokens, setAllTokens] = useState<{
     light: Record<string, string>;
     dark: Record<string, string>;
@@ -1172,9 +1185,14 @@ export const EditorPage: React.FC<EditorPageProps> = ({
             )}
 
             {activeTab === 'history' && activeScreen && (
-              <div className="w-80 border-l border-mockbird-border bg-mockbird-surface flex flex-col h-full shrink-0 shadow-2xl">
+              <div className="w-[26rem] max-w-[45vw] border-l border-mockbird-border bg-mockbird-surface flex flex-col h-full shrink-0 shadow-2xl">
                 <HistoryPanel
                   screenId={activeScreen.id}
+                  currentContent={{
+                    html_content: activeScreen.html_content || '',
+                    css_content: activeScreen.css_content || '',
+                    js_content: activeScreen.js_content || '',
+                  }}
                   onRevertSuccess={(revertedScreen) => {
                     history.markExternal(revertedScreen.html_content);
                     setScreens(prev => prev.map((s, idx) => idx === currentScreenIndex ? { ...s, ...revertedScreen } : s));

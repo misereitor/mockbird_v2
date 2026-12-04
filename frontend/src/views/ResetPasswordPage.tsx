@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { ShieldCheck, AlertCircle, CheckCircle2 } from 'lucide-react';
 import { withBasePath } from '../lib/basePath';
+import { MockbirdMark } from '../components/MockbirdMark';
 
 export const ResetPasswordPage: React.FC = () => {
   const token = new URLSearchParams(window.location.search).get('token') || '';
@@ -42,7 +43,7 @@ export const ResetPasswordPage: React.FC = () => {
     <div className="min-h-screen bg-mockbird-bg text-slate-100 flex items-center justify-center p-6">
       <div className="w-full max-w-sm">
         <div className="flex items-center gap-2.5 mb-8">
-          <div className="w-7 h-7 rounded-md bg-mockbird-blue flex items-center justify-center text-white font-bold text-sm">M</div>
+          <MockbirdMark className="w-7 h-7 rounded-md shrink-0" />
           <span className="font-semibold text-[15px] tracking-tight text-white">Mockbird</span>
         </div>
 

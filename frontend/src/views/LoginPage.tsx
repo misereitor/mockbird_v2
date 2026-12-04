@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { ShieldCheck, AlertCircle } from 'lucide-react';
+import { MockbirdMark } from '../components/MockbirdMark';
 
 interface LoginPageProps {
   onLoginSuccess: (user: any) => void;
@@ -62,7 +63,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
       {/* Coluna do formulário */}
       <div className="flex flex-col justify-between p-8 sm:p-12">
         <div className="flex items-center gap-2.5">
-          <div className="w-7 h-7 rounded-md bg-mockbird-blue flex items-center justify-center text-white font-bold text-sm">M</div>
+          <MockbirdMark className="w-7 h-7 rounded-md shrink-0" />
           <span className="font-semibold text-[15px] tracking-tight text-white">Mockbird</span>
         </div>
 

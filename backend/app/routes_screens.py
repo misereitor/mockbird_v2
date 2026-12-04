@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from typing import List
+import difflib
 
 from app.database import get_db
 from app.models import User, Screen, Canvas, Project, Workspace, ScreenRevision
@@ -18,6 +19,52 @@ from app.jsx import html_to_jsx
 from app.ws import broadcaster
 
 router = APIRouter(prefix="/api/screens", tags=["screens"])
+
+_CONTENT_FIELDS = (
+    ("html_content", "HTML"),
+    ("css_content", "CSS"),
+    ("js_content", "JS"),
+)
+
+
+def _line_delta(before: str, after: str) -> tuple[int, int]:
+    """Conta linhas adicionadas/removidas entre duas versões de texto."""
+    old_lines = (before or "").splitlines()
+    new_lines = (after or "").splitlines()
+    added = removed = 0
+    for line in difflib.unified_diff(old_lines, new_lines, lineterm="", n=0):
+        if line.startswith(("+++", "---", "@@")):
+            continue
+        if line.startswith("+"):
+            added += 1
+        elif line.startswith("-"):
+            removed += 1
+    return added, removed
+
+
+def _describe_content_changes(before: dict, after: dict) -> str:
+    """Resumo legível por arquivo, ex.: 'HTML +8 -2 · CSS +1 -0'."""
+    parts = []
+    for field, label in _CONTENT_FIELDS:
+        old_value = before.get(field) or ""
+        new_value = after.get(field) or ""
+        if old_value != new_value:
+            added, removed = _line_delta(old_value, new_value)
+            parts.append(f"{label} +{added} -{removed}")
+    return " · ".join(parts)
+
+
+def _content_snapshot(screen: Screen) -> dict:
+    return {
+        "html_content": screen.html_content or "",
+        "css_content": screen.css_content or "",
+        "js_content": screen.js_content or "",
+    }
+
+
+def _content_changed(before: dict, after: dict) -> bool:
+    return any((before.get(f) or "") != (after.get(f) or "") for f, _ in _CONTENT_FIELDS)
+
 
 
 async def _owned_canvas(canvas_id: str, current_user: User, db: AsyncSession, action: str = "read") -> Canvas:
@@ -95,7 +142,10 @@ async def update_screen(
     screen = await _owned_screen(screen_id, current_user, db, action="edit")
 
     update_data = payload.model_dump(exclude_unset=True)
-    
+    requested_summary = update_data.pop("change_summary", None)
+
+    before = _content_snapshot(screen)
+
     # Se marcou como is_entry, desmarca outras do mesmo canvas
     if update_data.get("is_entry") is True:
         other_screens = await db.execute(select(Screen).where(Screen.canvas_id == screen.canvas_id, Screen.id != screen.id))
@@ -105,19 +155,23 @@ async def update_screen(
     for key, value in update_data.items():
         setattr(screen, key, value)
 
-    screen.current_revision += 1
+    after = _content_snapshot(screen)
 
-    # Cria snapshot de revisão
-    rev = ScreenRevision(
-        screen_id=screen.id,
-        revision_number=screen.current_revision,
-        html_content=screen.html_content,
-        css_content=screen.css_content,
-        js_content=screen.js_content,
-        actor=current_user.name,
-        change_summary="Atualização visual/código",
-    )
-    db.add(rev)
+    # Só cria revisão quando o conteúdo realmente mudou. Isso evita entradas
+    # vazias no histórico (ex.: salvar sem alterar nada) e mantém o diff útil.
+    if _content_changed(before, after):
+        screen.current_revision += 1
+        summary = (requested_summary or "").strip() or _describe_content_changes(before, after) or "Atualização da tela"
+        rev = ScreenRevision(
+            screen_id=screen.id,
+            revision_number=screen.current_revision,
+            html_content=screen.html_content,
+            css_content=screen.css_content,
+            js_content=screen.js_content,
+            actor=current_user.name,
+            change_summary=summary[:255],
+        )
+        db.add(rev)
 
     await db.commit()
     await db.refresh(screen)
@@ -194,22 +248,35 @@ async def revert_screen_revision(
     if not rev:
         raise HTTPException(status_code=404, detail="Revisão não encontrada")
 
-    screen.html_content = rev.html_content
-    screen.css_content = rev.css_content
-    screen.js_content = rev.js_content
-    screen.current_revision += 1
+    before = _content_snapshot(screen)
+    after = {
+        "html_content": rev.html_content or "",
+        "css_content": rev.css_content or "",
+        "js_content": rev.js_content or "",
+    }
 
-    # Cria snapshot da reversão
-    new_rev = ScreenRevision(
-        screen_id=screen.id,
-        revision_number=screen.current_revision,
-        html_content=screen.html_content,
-        css_content=screen.css_content,
-        js_content=screen.js_content,
-        actor=current_user.name,
-        change_summary=f"Reversão para revisão #{rev.revision_number}",
-    )
-    db.add(new_rev)
+    if _content_changed(before, after):
+        screen.html_content = after["html_content"]
+        screen.css_content = after["css_content"]
+        screen.js_content = after["js_content"]
+        screen.current_revision += 1
+
+        detail = _describe_content_changes(before, after)
+        summary = f"Reversão completa para revisão #{rev.revision_number}"
+        if detail:
+            summary = f"{summary} · {detail}"
+
+        new_rev = ScreenRevision(
+            screen_id=screen.id,
+            revision_number=screen.current_revision,
+            html_content=screen.html_content,
+            css_content=screen.css_content,
+            js_content=screen.js_content,
+            actor=current_user.name,
+            change_summary=summary[:255],
+        )
+        db.add(new_rev)
+
     await db.commit()
     await db.refresh(screen)
     return screen
@@ -321,6 +388,7 @@ async def batch_update_screens(
             target_screen = screens_by_name.get(item.screen_name.lower().strip())
 
         if target_screen:
+            before = _content_snapshot(target_screen)
             target_screen.html_content = item.html_content
             if item.css_content is not None:
                 target_screen.css_content = item.css_content
@@ -336,17 +404,20 @@ async def batch_update_screens(
                 else:
                     target_screen.width, target_screen.height = 1440, 900
 
-            target_screen.current_revision += 1
-            rev = ScreenRevision(
-                screen_id=target_screen.id,
-                revision_number=target_screen.current_revision,
-                html_content=target_screen.html_content,
-                css_content=target_screen.css_content or "",
-                js_content=target_screen.js_content or "",
-                actor=current_user.name,
-                change_summary=item.change_summary or "Atualização em lote via API/MCP",
-            )
-            db.add(rev)
+            after = _content_snapshot(target_screen)
+            if _content_changed(before, after):
+                target_screen.current_revision += 1
+                summary = (item.change_summary or "").strip() or _describe_content_changes(before, after) or "Atualização em lote via API/MCP"
+                rev = ScreenRevision(
+                    screen_id=target_screen.id,
+                    revision_number=target_screen.current_revision,
+                    html_content=target_screen.html_content,
+                    css_content=target_screen.css_content or "",
+                    js_content=target_screen.js_content or "",
+                    actor=current_user.name,
+                    change_summary=summary[:255],
+                )
+                db.add(rev)
             updated.append({"id": target_screen.id, "name": target_screen.name, "canvas_id": target_screen.canvas_id})
         else:
             target_canvas = first_canvas

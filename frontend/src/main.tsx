@@ -1,8 +1,20 @@
 import React from 'react'
 import ReactDOM from 'react-dom/client'
 import { App } from './App'
-import { withBasePath } from './lib/basePath'
+import { getBasePath, withBasePath } from './lib/basePath'
 import './index.css'
+
+// Ajusta links de favicon quando executado sob subpath (ex.: /mockbird ou /mockbrid)
+if (getBasePath()) {
+  document
+    .querySelectorAll<HTMLLinkElement>('link[rel="icon"], link[rel="shortcut icon"], link[rel="apple-touch-icon"]')
+    .forEach((link) => {
+      const href = link.getAttribute('href');
+      if (href && href.startsWith('/')) {
+        link.setAttribute('href', withBasePath(href));
+      }
+    });
+}
 
 // Interceptor global para anexar subpath (quando em proxy reverso) e X-CSRF-Token em mutações
 const originalFetch = window.fetch;

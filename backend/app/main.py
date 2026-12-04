@@ -93,6 +93,14 @@ async def health_check():
 
 FRONTEND_DIST = "/app/frontend_dist"
 
+_ROOT_FAVICON_FILES = {
+    "favicon.svg",
+    "favicon.ico",
+    "favicon-16x16.png",
+    "favicon-32x32.png",
+    "apple-touch-icon.png",
+}
+
 if os.path.exists(FRONTEND_DIST):
     app.mount(
         "/assets",
@@ -106,14 +114,21 @@ if os.path.exists(FRONTEND_DIST):
             raise HTTPException(
                 status_code=404, detail="Endpoint de API não encontrado"
             )
+        if full_path in _ROOT_FAVICON_FILES:
+            static_file = os.path.join(FRONTEND_DIST, full_path)
+            if os.path.isfile(static_file):
+                return FileResponse(static_file)
         index_file = os.path.join(FRONTEND_DIST, "index.html")
         if os.path.exists(index_file):
             prefix = request.headers.get("x-forwarded-prefix", "").rstrip("/")
             if prefix:
                 with open(index_file, "r", encoding="utf-8") as f:
                     html = f.read()
-                html = html.replace('src="/assets/', f'src="{prefix}/assets/').replace(
-                    'href="/assets/', f'href="{prefix}/assets/'
+                html = (
+                    html.replace('src="/assets/', f'src="{prefix}/assets/')
+                    .replace('href="/assets/', f'href="{prefix}/assets/')
+                    .replace('href="/favicon', f'href="{prefix}/favicon')
+                    .replace('href="/apple-touch-icon', f'href="{prefix}/apple-touch-icon')
                 )
                 return HTMLResponse(content=html)
             return FileResponse(index_file)
